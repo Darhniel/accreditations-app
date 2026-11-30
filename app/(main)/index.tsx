@@ -5,6 +5,7 @@ import { useRouter } from 'expo-router';
 import { useAuth } from '@/context/AuthContext';
 import { StatusBar } from 'expo-status-bar';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { Ionicons } from '@react-native-vector-icons/ionicons';
 
 export default function HomeScreen() {
   const [events, setEvents] = useState<any[]>([]);
@@ -62,10 +63,38 @@ export default function HomeScreen() {
       <View style={[styles.header, { paddingTop: insets.top + 12 }]}>
         <View style={styles.headerInner}>
           <Text style={styles.headerTitle} numberOfLines={1}>My Events</Text>
-          <TouchableOpacity onPress={handleLogout} style={styles.logoutBtn}>
-            <Text style={styles.logoutText}>Logout</Text>
-          </TouchableOpacity>
+          <View style={styles.headerActions}>
+            <TouchableOpacity
+              onPress={() => router.push('/(main)/settings')}
+              style={styles.iconBtn}
+              accessibilityRole="button"
+              accessibilityLabel="Settings"
+            >
+              <Ionicons name="settings-outline" size={22} color="#374151" />
+            </TouchableOpacity>
+            <TouchableOpacity onPress={handleLogout} style={styles.logoutBtn}>
+              <Text style={styles.logoutText}>Logout</Text>
+            </TouchableOpacity>
+          </View>
         </View>
+      </View>
+
+      <View style={styles.headcountWrap}>
+        <TouchableOpacity
+          style={styles.headcountCard}
+          onPress={() => router.push('/(main)/headcount')}
+        >
+          <View style={styles.headcountIcon}>
+            <Ionicons name="people" size={22} color="#166534" />
+          </View>
+          <View style={styles.headcountText}>
+            <Text style={styles.headcountTitle}>OBI&apos;s House</Text>
+            {/* <Text style={styles.headcountSubtitle}>
+              Count entries with unique wristband codes
+            </Text> */}
+          </View>
+          <Ionicons name="chevron-forward" size={20} color="#9CA3AF" />
+        </TouchableOpacity>
       </View>
 
       {loading ? (
@@ -116,8 +145,43 @@ const styles = StyleSheet.create({
     alignSelf: 'center'
   },
   headerTitle: { flexShrink: 1, marginRight: 12, fontSize: 24, fontWeight: 'bold', color: '#111827' },
+  headerActions: { flexDirection: 'row', alignItems: 'center', gap: 4 },
+  iconBtn: { padding: 8 },
   logoutBtn: { padding: 8 },
   logoutText: { color: '#E55353', fontWeight: '600', fontSize: 16 },
+  headcountWrap: {
+    width: '100%',
+    maxWidth: 720,
+    alignSelf: 'center',
+    paddingHorizontal: 16,
+    paddingTop: 16
+  },
+  headcountCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    backgroundColor: '#FFF',
+    padding: 14,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: '#D1FAE5',
+    shadowColor: '#000',
+    shadowOpacity: 0.05,
+    shadowRadius: 4,
+    shadowOffset: { width: 0, height: 2 },
+    elevation: 2
+  },
+  headcountIcon: {
+    width: 42,
+    height: 42,
+    borderRadius: 21,
+    backgroundColor: '#DCFCE7',
+    alignItems: 'center',
+    justifyContent: 'center'
+  },
+  headcountText: { flex: 1 },
+  headcountTitle: { fontSize: 16, fontWeight: '700', color: '#111827' },
+  headcountSubtitle: { fontSize: 13, color: '#6B7280', marginTop: 2 },
   listContent: { padding: 16 },
   card: {
     backgroundColor: '#FFF',

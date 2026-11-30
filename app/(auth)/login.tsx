@@ -4,6 +4,8 @@ import { api } from '../../src/services/api';
 import { useAuth } from '@/context/AuthContext';
 import { Ionicons } from "@react-native-vector-icons/ionicons";
 import { SafeAreaView } from 'react-native-safe-area-context';
+import * as WebBrowser from 'expo-web-browser';
+import { PRIVACY_POLICY_URL } from '@/services/account';
 
 export default function LoginScreen() {
     const [email, setEmail] = useState('');
@@ -95,6 +97,20 @@ export default function LoginScreen() {
                         <TouchableOpacity style={styles.button} onPress={handleLogin} disabled={loading}>
                             {loading ? <ActivityIndicator color="#FFF" /> : <Text style={styles.buttonText}>Login</Text>}
                         </TouchableOpacity>
+                        {PRIVACY_POLICY_URL ? (
+                            <TouchableOpacity
+                                style={styles.privacyLink}
+                                onPress={() => {
+                                    void WebBrowser.openBrowserAsync(PRIVACY_POLICY_URL).catch(() => {
+                                        Alert.alert('Could not open link', 'Please try again later.');
+                                    });
+                                }}
+                                accessibilityRole="link"
+                                accessibilityLabel="Privacy policy"
+                            >
+                                <Text style={styles.privacyText}>Privacy Policy</Text>
+                            </TouchableOpacity>
+                        ) : null}
                         {/* <TouchableOpacity onPress={() => router.navigate("/_sitemap")}>
                             <Text>SITEMAP</Text>
                         </TouchableOpacity> */}
@@ -136,4 +152,6 @@ const styles = StyleSheet.create({
     },
     button: { backgroundColor: '#111827', padding: 16, borderRadius: 12, alignItems: 'center', marginTop: 8 },
     buttonText: { color: '#FFF', fontSize: 16, fontWeight: '600' },
+    privacyLink: { alignSelf: 'center', paddingVertical: 16 },
+    privacyText: { color: '#6B7280', fontSize: 14, textDecorationLine: 'underline' },
 });

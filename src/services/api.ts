@@ -1,15 +1,29 @@
 import * as SecureStore from 'expo-secure-store';
 import { GuestSummary, ActivityLog } from '@/types';
 import { triggerForceLogout } from './authEvents';
+import {
+    accreditOrganizerGuest,
+    getOrganizerActivityLog,
+    searchOrganizerGuests,
+} from './organizerApi';
 
-// ⚠️ CHANGE THIS TO YOUR RENDER URL WHEN DEPLOYED
-// (also supports `EXPO_PUBLIC_API_URL` so the deployment host can be set
-// per build without editing source)
-const API_BASE_URL = process.env.EXPO_PUBLIC_API_URL || 'http://192.168.100.6:8000/api';
+// Production builds must provide `EXPO_PUBLIC_API_URL` (set per profile in
+// eas.json / the Expo dashboard). The LAN fallback is development-only so a
+// misconfigured store build can never ship pointing at a developer machine.
+const configuredApiUrl = process.env.EXPO_PUBLIC_API_URL?.trim();
+const DEV_API_FALLBACK = 'http://192.168.100.6:8000/api';
 
-export { API_BASE_URL };
+export const API_BASE_URL = (
+    configuredApiUrl || (__DEV__ ? DEV_API_FALLBACK : '')
+).replace(/\/+$/, '');
 
-console.log('API_BASE_URL:', API_BASE_URL); // Log the API base URL for debugging purposes
+const assertApiConfigured = () => {
+    if (!API_BASE_URL) {
+        throw new Error(
+            'The app API is not configured. Set EXPO_PUBLIC_API_URL for this build.'
+        );
+    }
+};
 /**
  * Single-flight token refresh: when several requests expire at once they all
  * await one refresh call instead of racing to mint new tokens.
@@ -20,6 +34,7 @@ export const refreshTokens = async (): Promise<boolean> => {
     if (!refreshPromise) {
         refreshPromise = (async () => {
             try {
+                assertApiConfigured();
                 const refreshToken = await SecureStore.getItemAsync('refresh_token');
                 if (!refreshToken) return false;
 
@@ -51,6 +66,8 @@ export const refreshTokens = async (): Promise<boolean> => {
 };
 
 export const api = async (endpoint: string, options: RequestInit = {}) => {
+    assertApiConfigured();
+
     const headers: HeadersInit = {
         'Content-Type': 'application/json',
         ...(options.headers as Record<string, string> || {}),
@@ -92,14 +109,14 @@ export const api = async (endpoint: string, options: RequestInit = {}) => {
     }
 
     if (response.status === 404) {
-        const errorData  = await response.json();
-        let errorMessage = errorData.message || errorData.detail || errorData.error || errorData.non_field_errors?.[0] || 'An error occurred';
+        const errorData = await response.json().catch(() => ({}));
+        const errorMessage = errorData.message || errorData.detail || errorData.error || errorData.non_field_errors?.[0] || 'An error occurred';
         throw new Error(errorMessage)
     }
     
     if (response.status === 409) {
-        const errorData  = await response.json();
-        let errorMessage = errorData.message || errorData.detail || errorData.error || errorData.non_field_errors?.[0] || 'An error occurred';
+        const errorData = await response.json().catch(() => ({}));
+        const errorMessage = errorData.message || errorData.detail || errorData.error || errorData.non_field_errors?.[0] || 'An error occurred';
         throw new Error(errorMessage)
     }
 
@@ -114,7 +131,13 @@ export const api = async (endpoint: string, options: RequestInit = {}) => {
         throw new Error(message);
     }
 
-    return response.json();
+    // Endpoints such as account deletion legitimately return no body.
+    if (response.status === 204 || response.status === 205) {
+        return null;
+    }
+
+    const body = await response.text();
+    return body ? JSON.parse(body) : null;
 };
 
 const forceLogout = async () => {
@@ -125,18 +148,19 @@ const forceLogout = async () => {
     triggerForceLogout();
 };
 
-export const searchGuests = async (eventId: number, query: string): Promise<GuestSummary[]> => {
-    const data = await api(`/events/${eventId}/search-guests/?q=${encodeURIComponent(query)}`);
-    return data;
+export const searchGuests = async (_eventId: number, query: string): Promise<GuestSummary[]> => {
+    return searchOrganizerGuests(query);
 };
 
-export const checkInGuest = async (eventId: number, identifier: string, locationId: number | null) => {
-    return api(`/events/${eventId}/check-in/`, {
-        method: 'POST',
-        body: JSON.stringify({ identifier, location_id: locationId }),
-    });
+export const checkInGuest = async (
+    _eventId: number,
+    identifier: string,
+    _locationId: number | null,
+    identifierField: 'unique_code' | 'q' = 'q'
+) => {
+    return accreditOrganizerGuest(identifier, identifierField);
 };
 
-export const getActivityLog = async (eventId: number): Promise<ActivityLog[]> => {
-    return api(`/events/${eventId}/activity-log/`);
+export const getActivityLog = async (_eventId: number): Promise<ActivityLog[]> => {
+    return getOrganizerActivityLog();
 };

@@ -9,7 +9,12 @@
       "distribution": "internal",
       "environment": "development",
       "env": {
-        "EXPO_PUBLIC_API_URL": "https://api.accredit.vip/api"
+        "EXPO_PUBLIC_API_URL": "https://api.accredit.vip/api",
+        "EXPO_PUBLIC_HEADCOUNT_API_URL": "https://accredit.vip/api/v1",
+        "EXPO_PUBLIC_ORGANIZER_API_URL": "https://flyingfishsurprisinglygoodsets.com",
+        "EXPO_PUBLIC_PRIVACY_POLICY_URL": "https://accredit.vip/privacy-policy",
+        "EXPO_PUBLIC_SUPPORT_EMAIL": "support@accredit.vip",
+        "EXPO_PUBLIC_ACCOUNT_DELETION_ENDPOINT": "/auth/account/"
       }
     },
     "preview": {
@@ -19,14 +24,24 @@
         "buildType": "apk"
       },
       "env": {
-        "EXPO_PUBLIC_API_URL": "https://api.accredit.vip/api"
+        "EXPO_PUBLIC_API_URL": "https://api.accredit.vip/api",
+        "EXPO_PUBLIC_HEADCOUNT_API_URL": "https://accredit.vip/api/v1",
+        "EXPO_PUBLIC_ORGANIZER_API_URL": "https://flyingfishsurprisinglygoodsets.com",
+        "EXPO_PUBLIC_PRIVACY_POLICY_URL": "https://accredit.vip/privacy-policy",
+        "EXPO_PUBLIC_SUPPORT_EMAIL": "support@accredit.vip",
+        "EXPO_PUBLIC_ACCOUNT_DELETION_ENDPOINT": "/auth/account/"
       }
     },
     "production": {
       "autoIncrement": true,
       "environment": "production",
       "env": {
-        "EXPO_PUBLIC_API_URL": "https://api.accredit.vip/api"
+        "EXPO_PUBLIC_API_URL": "https://api.accredit.vip/api",
+        "EXPO_PUBLIC_HEADCOUNT_API_URL": "https://accredit.vip/api/v1",
+        "EXPO_PUBLIC_ORGANIZER_API_URL": "https://flyingfishsurprisinglygoodsets.com",
+        "EXPO_PUBLIC_PRIVACY_POLICY_URL": "https://accredit.vip/privacy-policy",
+        "EXPO_PUBLIC_SUPPORT_EMAIL": "support@accredit.vip",
+        "EXPO_PUBLIC_ACCOUNT_DELETION_ENDPOINT": "/auth/account/"
       }
     }
   },

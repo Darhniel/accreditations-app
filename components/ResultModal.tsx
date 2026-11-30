@@ -71,11 +71,30 @@ export default function ResultModal({ success, message, guest, onClose }: Result
         {isSuccess && guest && (
           <View style={styles.details}>
             <Text style={styles.guestName}>{guest.names ?? guest.adult_names}</Text>
-            <View style={styles.badgeRow}>
-              <View style={[styles.badge, { backgroundColor: guest.category_color || '#6B7280' }]}>
-                <Text style={styles.badgeText}>{guest.category_name || 'Regular'}</Text>
+            {guest.email ? <Text style={styles.detailLine}>{guest.email}</Text> : null}
+            {guest.phone ? <Text style={styles.detailLine}>{guest.phone}</Text> : null}
+            {guest.unique_code || guest.ticket_number ? (
+              <Text style={styles.detailCode}>
+                {guest.unique_code ?? guest.ticket_number}
+              </Text>
+            ) : null}
+            {guest.is_checked_in_today ? (
+              <Text style={styles.detailLine}>
+                Checked in {guest.accredited_today?.time ?? 'today'}
+              </Text>
+            ) : null}
+            {guest.has_received_gift_today ? (
+              <Text style={styles.detailLine}>
+                Gift collected {guest.gift_today?.time ?? 'today'}
+              </Text>
+            ) : null}
+            {guest.category_name ? (
+              <View style={styles.badgeRow}>
+                <View style={[styles.badge, { backgroundColor: guest.category_color || '#6B7280' }]}>
+                  <Text style={styles.badgeText}>{guest.category_name}</Text>
+                </View>
               </View>
-            </View>
+            ) : null}
           </View>
         )}
 
@@ -115,8 +134,13 @@ const styles = StyleSheet.create({
     width: '100%', backgroundColor: '#F9FAFB', padding: 16,
     borderRadius: 12, marginBottom: 24, alignItems: 'flex-start',
   },
-  guestName: { fontSize: 18, fontWeight: '700', color: '#111827', marginBottom: 12 },
-  badgeRow: { flexDirection: 'row', alignItems: 'center', gap: 12 },
+  guestName: { fontSize: 18, fontWeight: '700', color: '#111827', marginBottom: 8 },
+  detailLine: { fontSize: 13, color: '#4B5563', marginBottom: 4 },
+  detailCode: {
+    fontSize: 13, color: '#111827', fontWeight: '600', marginBottom: 4,
+    fontVariant: ['tabular-nums'],
+  },
+  badgeRow: { flexDirection: 'row', alignItems: 'center', gap: 12, marginTop: 6 },
   badge: { paddingHorizontal: 12, paddingVertical: 6, borderRadius: 999 },
   badgeText: { color: '#FFF', fontSize: 13, fontWeight: '600' },
   doneBtn: {

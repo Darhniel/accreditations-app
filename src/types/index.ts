@@ -23,6 +23,13 @@ export interface Event {
   locations: Location[];
 }
 
+export interface OrganizerTime {
+  date: string;
+  time: string;
+  tickets_printed?: boolean;
+  printed_at?: string | null;
+}
+
 export interface GuestSummary {
   id: number;
   names: string;
@@ -32,6 +39,46 @@ export interface GuestSummary {
   category_color: string;
   is_checked_in_today: boolean;
   ticket_number: string;
+  unique_code?: string;
+  email?: string;
+  phone?: string;
+  age_band?: string;
+  sex?: string;
+  location?: string;
+  has_received_gift_today?: boolean;
+  accredited_today?: OrganizerTime | null;
+  gift_today?: OrganizerTime | null;
+}
+
+export interface StaffSummary {
+  id: number;
+  name: string;
+  email?: string;
+  unique_code: string;
+  is_accredited: boolean;
+  accredited_at: string | null;
+  name_provided: boolean;
+}
+
+export type PendingActionType = 'guest_checkin' | 'guest_gift' | 'staff_checkin';
+export type PendingActionStatus = 'pending' | 'synced' | 'conflict';
+
+export interface PendingAction {
+  id: number;
+  action_type: PendingActionType;
+  identifier: string;
+  guest_id: number | null;
+  staff_id: number | null;
+  event_id: number;
+  location_id: number | null;
+  user_id: number | null;
+  staff_name: string | null;
+  timestamp: number;
+  client_uuid: string | null;
+  sync_status: PendingActionStatus;
+  attempts: number;
+  last_attempt_at: number | null;
+  server_message: string | null;
 }
 
 export interface ActivityLog {
