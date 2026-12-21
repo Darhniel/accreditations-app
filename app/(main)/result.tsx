@@ -17,6 +17,7 @@ import {
     OrganizerApiError,
 } from '@/services/organizerApi';
 import { cacheGuest } from '@/services/database';
+import { getActiveOrganizerProfile } from '@/services/organizerProfiles';
 
 export default function ResultScreen() {
     const { success, message, guest } = useLocalSearchParams<{
@@ -30,6 +31,7 @@ export default function ResultScreen() {
     const isAlready = success === 'already';
     const isAccepted = isSuccess || isAlready;
     const isQueued = success === 'queued';
+    const supportsGifts = getActiveOrganizerProfile().supportsGifts;
     const guestData: GuestSummary | null =
         guest && guest !== 'null' ? JSON.parse(guest) : null;
     const [giftCollected, setGiftCollected] = useState(
@@ -194,7 +196,7 @@ export default function ResultScreen() {
                     </View>
                 )}
 
-                {isAccepted && uniqueCode ? (
+                {isAccepted && uniqueCode && supportsGifts ? (
                     <Pressable
                         onPress={handleCollectGift}
                         disabled={collectingGift || giftCollected}

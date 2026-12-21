@@ -1,11 +1,22 @@
 import React, { useEffect, useState } from 'react';
 import { View, Text, FlatList, StyleSheet, ActivityIndicator, TouchableOpacity, Alert } from 'react-native';
 import { api } from '@/services/api';
+import { registerEventOrganizers } from '@/services/eventOrganizer';
+import { refreshRecipeRegistry } from '@/services/organizerRecipeRegistry';
 import { useRouter } from 'expo-router';
 import { useAuth } from '@/context/AuthContext';
 import { StatusBar } from 'expo-status-bar';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@react-native-vector-icons/ionicons';
+
+/** Newest events first, regardless of the order the API returns. */
+const sortEventsNewestFirst = (list: any[]): any[] =>
+  [...list].sort((a, b) => {
+    const byDate = String(b.start_date ?? '').localeCompare(
+      String(a.start_date ?? '')
+    );
+    return byDate || (b.id ?? 0) - (a.id ?? 0);
+  });
 
 export default function HomeScreen() {
   const [events, setEvents] = useState<any[]>([]);
@@ -23,7 +34,11 @@ export default function HomeScreen() {
     (async () => {
       try {
         const data = await api('/events/');
-        if (active) setEvents(data);
+        registerEventOrganizers(data);
+        void refreshRecipeRegistry().catch((error: unknown) =>
+          console.warn('Recipe registry refresh failed:', error)
+        );
+        if (active) setEvents(sortEventsNewestFirst(data));
       } catch (error: any) {
         if (active) {
           Alert.alert('Error', 'Failed to load events. Please check your connection.');
@@ -43,7 +58,11 @@ export default function HomeScreen() {
     setRefreshing(true);
     try {
       const data = await api('/events/');
-      setEvents(data);
+      registerEventOrganizers(data);
+      await refreshRecipeRegistry().catch((error: unknown) =>
+        console.warn('Recipe registry refresh failed:', error)
+      );
+      setEvents(sortEventsNewestFirst(data));
     } catch (error: any) {
       Alert.alert('Error', 'Failed to refresh events. Please check your connection.');
       console.error('Failed to refresh events', error);
@@ -77,24 +96,6 @@ export default function HomeScreen() {
             </TouchableOpacity>
           </View>
         </View>
-      </View>
-
-      <View style={styles.headcountWrap}>
-        <TouchableOpacity
-          style={styles.headcountCard}
-          onPress={() => router.push('/(main)/headcount')}
-        >
-          <View style={styles.headcountIcon}>
-            <Ionicons name="people" size={22} color="#166534" />
-          </View>
-          <View style={styles.headcountText}>
-            <Text style={styles.headcountTitle}>OBI&apos;s House</Text>
-            {/* <Text style={styles.headcountSubtitle}>
-              Count entries with unique wristband codes
-            </Text> */}
-          </View>
-          <Ionicons name="chevron-forward" size={20} color="#9CA3AF" />
-        </TouchableOpacity>
       </View>
 
       {loading ? (
@@ -149,39 +150,6 @@ const styles = StyleSheet.create({
   iconBtn: { padding: 8 },
   logoutBtn: { padding: 8 },
   logoutText: { color: '#E55353', fontWeight: '600', fontSize: 16 },
-  headcountWrap: {
-    width: '100%',
-    maxWidth: 720,
-    alignSelf: 'center',
-    paddingHorizontal: 16,
-    paddingTop: 16
-  },
-  headcountCard: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 12,
-    backgroundColor: '#FFF',
-    padding: 14,
-    borderRadius: 12,
-    borderWidth: 1,
-    borderColor: '#D1FAE5',
-    shadowColor: '#000',
-    shadowOpacity: 0.05,
-    shadowRadius: 4,
-    shadowOffset: { width: 0, height: 2 },
-    elevation: 2
-  },
-  headcountIcon: {
-    width: 42,
-    height: 42,
-    borderRadius: 21,
-    backgroundColor: '#DCFCE7',
-    alignItems: 'center',
-    justifyContent: 'center'
-  },
-  headcountText: { flex: 1 },
-  headcountTitle: { fontSize: 16, fontWeight: '700', color: '#111827' },
-  headcountSubtitle: { fontSize: 13, color: '#6B7280', marginTop: 2 },
   listContent: { padding: 16 },
   card: {
     backgroundColor: '#FFF',

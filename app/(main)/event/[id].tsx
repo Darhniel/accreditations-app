@@ -1,8 +1,9 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
     ActivityIndicator,
     Alert,
     FlatList,
+    Keyboard,
     Modal,
     Platform,
     RefreshControl,
@@ -11,6 +12,7 @@ import {
     Text,
     TextInput,
     TouchableOpacity,
+    useWindowDimensions,
     View,
 } from 'react-native';
 import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
@@ -19,12 +21,13 @@ import NetInfo from '@react-native-community/netinfo';
 import { StatusBar } from 'expo-status-bar';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@react-native-vector-icons/ionicons';
-import { searchGuests } from '@/services/api';
 import {
+    getOrganizerActivityLog,
     getOrganizerGuests,
     getOrganizerStaff,
     isAbortError,
     OrganizerApiError,
+    searchOrganizerGuests,
     toOrganizerActivityLog,
 } from '@/services/organizerApi';
 import { ActivityLog, GuestSummary, PendingAction } from '@/types';
@@ -43,7 +46,12 @@ import {
     searchLocalGuests,
 } from '@/services/database';
 import { subscribeToSync, SyncEvent, triggerSync } from '@/services/sync';
+import { resolveOrganizerProfileForEvent } from '@/services/organizerProfiles';
+import { ensureOrganizerProfileForEvent } from '@/services/organizerProfileSwitch';
+import { UnsupportedOrganizerError } from '@/services/organizerRecipes';
 import ResultModal from '../../../components/ResultModal';
+import { printOrganizerSlip } from '@/services/terminalHardware';
+import { guestMemberRows } from '@/services/guestMembers';
 
 const ROSTER_TTL_MS = 5 * 60 * 1000;
 
@@ -75,6 +83,34 @@ export default function CheckInScreen() {
     const eventId = Number.isFinite(parsedEventId) ? parsedEventId : 0;
     const router = useRouter();
     const insets = useSafeAreaInsets();
+
+    // An event bound to an organizer this build cannot serve fails closed here,
+    // before any scan can reach the wrong organizer's API.
+    const profileState = useMemo(() => {
+        try {
+            return {
+                profile: resolveOrganizerProfileForEvent(eventId),
+                error: null as Error | null,
+            };
+        } catch (error) {
+            return {
+                profile: null,
+                error:
+                    error instanceof Error
+                        ? error
+                        : new Error(
+                              'This event organizer is not supported yet.'
+                          ),
+            };
+        }
+    }, [eventId]);
+    const profile = profileState.profile;
+    const isLifetime = profile?.accreditationScope === 'lifetime';
+    const supportsStaff = profile?.supportsStaff ?? false;
+    const supportsGifts = profile?.supportsGifts ?? false;
+    const minimumSearchLength = profile?.minimumSearchLength ?? 3;
+    const searchMode = profile?.searchMode ?? 'server';
+    const hasActivityFeed = Boolean(profile?.recipe.activity);
 
     const [isOnline, setIsOnline] = useState(true);
     const [searchQuery, setSearchQuery] = useState('');
@@ -119,6 +155,58 @@ export default function CheckInScreen() {
     const lastFetchRef = useRef(0);
     const abortRef = useRef<AbortController | null>(null);
     const mountedRef = useRef(true);
+    const rootRef = useRef<React.ComponentRef<typeof View>>(null);
+    const searchBoxRef = useRef<React.ComponentRef<typeof View>>(null);
+    const { height: windowHeight } = useWindowDimensions();
+    const [keyboardHeight, setKeyboardHeight] = useState(0);
+    const [dropdownFrame, setDropdownFrame] = useState<{
+        top: number;
+        left: number;
+        width: number;
+        maxHeight: number;
+    } | null>(null);
+
+    useEffect(() => {
+        const show = Keyboard.addListener('keyboardDidShow', (event) =>
+            setKeyboardHeight(event.endCoordinates.height)
+        );
+        const hide = Keyboard.addListener('keyboardDidHide', () =>
+            setKeyboardHeight(0)
+        );
+        return () => {
+            show.remove();
+            hide.remove();
+        };
+    }, []);
+
+    const measureDropdown = useCallback(() => {
+        const root = rootRef.current;
+        const box = searchBoxRef.current;
+        if (!root || !box) return;
+        root.measureInWindow((rootX, rootY, _rootWidth, rootHeight) => {
+            box.measureInWindow((x, y, width, height) => {
+                const top = y - rootY + height + 4;
+                const aboveKeyboard =
+                    windowHeight - keyboardHeight - (rootY + top) - 12;
+                setDropdownFrame({
+                    top,
+                    left: x - rootX,
+                    width,
+                    maxHeight: Math.max(
+                        96,
+                        Math.min(320, rootHeight - top - 12, aboveKeyboard)
+                    ),
+                });
+            });
+        });
+    }, [keyboardHeight, windowHeight]);
+
+    useEffect(() => {
+        if (searchResults.length > 0) {
+            const timer = setTimeout(measureDropdown, 0);
+            return () => clearTimeout(timer);
+        }
+    }, [searchResults.length, measureDropdown]);
 
     useEffect(() => {
         mountedRef.current = true;
@@ -197,8 +285,46 @@ export default function CheckInScreen() {
         async (force = false) => {
             if (fetchInFlightRef.current) return;
 
+            try {
+                await ensureOrganizerProfileForEvent(eventId);
+            } catch (error) {
+                if (mountedRef.current) {
+                    setRosterStatus('error');
+                    if (force || error instanceof UnsupportedOrganizerError) {
+                        Alert.alert(
+                            error instanceof UnsupportedOrganizerError
+                                ? 'Organizer not supported'
+                                : 'Could not switch organizer',
+                            error instanceof Error
+                                ? error.message
+                                : 'Please try again.'
+                        );
+                    }
+                }
+                return;
+            }
+
+            // A cold start can leave queued scans from the last session; once
+            // the profile is active, replay them against the right organizer.
+            triggerSync();
+
+            if (!mountedRef.current) return;
+
             const cached = await hydrateFromCache();
             if (!mountedRef.current) return;
+
+            // Organizers with a dedicated activity feed show the server's
+            // recent log instead of deriving it from the cached roster.
+            if (hasActivityFeed && isOnline) {
+                try {
+                    const feed = await getOrganizerActivityLog();
+                    if (mountedRef.current) setActivityLog(feed);
+                } catch (feedError) {
+                    if (!isAbortError(feedError)) {
+                        console.warn('Activity log refresh failed:', feedError);
+                    }
+                }
+            }
 
             // A focus event and the connectivity effect can both reach this
             // point while the hydration read is in flight; only one download
@@ -248,20 +374,26 @@ export default function CheckInScreen() {
 
                 setCachedGuestCount(guests.length);
                 setRosterStatus('ready');
-                setActivityLog(toOrganizerActivityLog(guests));
+                if (!hasActivityFeed) {
+                    setActivityLog(toOrganizerActivityLog(guests, !isLifetime));
+                }
                 setLastSynced(Date.now());
                 lastFetchRef.current = Date.now();
 
-                try {
-                    const staff = await getOrganizerStaff({
-                        signal: controller.signal,
-                    });
-                    await cacheStaffList(staff);
-                    if (mountedRef.current) setCachedStaffCount(staff.length);
-                } catch (staffError) {
-                    if (!isAbortError(staffError)) {
-                        console.warn('Staff roster refresh failed:', staffError);
+                if (supportsStaff) {
+                    try {
+                        const staff = await getOrganizerStaff({
+                            signal: controller.signal,
+                        });
+                        await cacheStaffList(staff);
+                        if (mountedRef.current) setCachedStaffCount(staff.length);
+                    } catch (staffError) {
+                        if (!isAbortError(staffError)) {
+                            console.warn('Staff roster refresh failed:', staffError);
+                        }
                     }
+                } else if (mountedRef.current) {
+                    setCachedStaffCount(0);
                 }
             } catch (error) {
                 if (isAbortError(error)) return;
@@ -292,7 +424,7 @@ export default function CheckInScreen() {
                 }
             }
         },
-        [hydrateFromCache, isOnline]
+        [eventId, hasActivityFeed, hydrateFromCache, isLifetime, isOnline, supportsStaff]
     );
 
     useEffect(() => {
@@ -316,7 +448,7 @@ export default function CheckInScreen() {
                     });
                     break;
 
-                case 'sync_success':
+                case 'sync_success': {
                     Haptics.notificationAsync(
                         Haptics.NotificationFeedbackType.Success
                     );
@@ -333,7 +465,26 @@ export default function CheckInScreen() {
                             ),
                         ]);
                     }
+                    if (event.print) {
+                        const printPayload = event.print;
+                        void printOrganizerSlip(printPayload).then(
+                            (printOutcome) => {
+                                if (!printOutcome.message || printOutcome.printed) {
+                                    return;
+                                }
+                                setAutoResult((previous) =>
+                                    previous
+                                        ? {
+                                              ...previous,
+                                              message: `${previous.message}\n${printOutcome.message}`,
+                                          }
+                                        : previous
+                                );
+                            }
+                        );
+                    }
                     break;
+                }
 
                 case 'sync_conflict':
                     Haptics.notificationAsync(
@@ -406,19 +557,39 @@ export default function CheckInScreen() {
     // Debounced Search
     useEffect(() => {
         if (searchTimer.current) clearTimeout(searchTimer.current);
-        if (searchQuery.trim().length < 3) {
+        if (searchMode === 'none') {
+            setTimeout(() => setSearchResults([]), 0);
+            return;
+        }
+        if (searchQuery.trim().length < minimumSearchLength) {
             setTimeout(() => setSearchResults([]), 0);
             return;
         }
         searchTimer.current = setTimeout(async () => {
             setIsSearching(true);
             try {
-                if (isOnline) {
-                    const results = await searchGuests(
-                        eventId,
-                        searchQuery.trim()
+                // Recipe search mode decides whether the organizer's server
+                // is queried or the cached roster is filtered locally. Offline
+                // always falls back to the cached roster.
+                if (isOnline && searchMode === 'server') {
+                    const query = searchQuery.trim();
+                    const [serverResults, cachedResults] = await Promise.all([
+                        searchOrganizerGuests(query),
+                        searchLocalGuests(query).catch(() => []),
+                    ]);
+                    const merged = [...serverResults];
+                    const seen = new Set(
+                        serverResults.map((guest) =>
+                            guest.unique_code || guest.ticket_number
+                        )
                     );
-                    if (mountedRef.current) setSearchResults(results);
+                    for (const guest of cachedResults) {
+                        const code = guest.unique_code || guest.ticket_number;
+                        if (seen.has(code)) continue;
+                        seen.add(code);
+                        merged.push(guest);
+                    }
+                    if (mountedRef.current) setSearchResults(merged);
                 } else {
                     const results = await searchLocalGuests(searchQuery.trim());
                     if (mountedRef.current) setSearchResults(results);
@@ -446,7 +617,7 @@ export default function CheckInScreen() {
         return () => {
             if (searchTimer.current) clearTimeout(searchTimer.current);
         };
-    }, [searchQuery, isOnline, eventId]);
+    }, [searchMode, searchQuery, isOnline, eventId, minimumSearchLength]);
 
     const openVerification = useCallback(
         (
@@ -472,7 +643,7 @@ export default function CheckInScreen() {
 
     const handleSearchChange = (text: string) => {
         setSearchQuery(text);
-        if (text.trim().length < 3) {
+        if (text.trim().length < minimumSearchLength) {
             setSearchResults([]);
         }
     };
@@ -494,9 +665,42 @@ export default function CheckInScreen() {
             minute: '2-digit',
         })
         : 'never';
+    const rosterSummary = supportsStaff
+        ? `${cachedGuestCount.toLocaleString()} guests and ${cachedStaffCount.toLocaleString()} staff cached`
+        : `${cachedGuestCount.toLocaleString()} guests cached`;
+
+    if (!profile) {
+        return (
+            <View style={styles.container}>
+                <StatusBar style="dark" />
+                <View
+                    style={[
+                        styles.unsupportedCard,
+                        { paddingTop: insets.top + 24 },
+                    ]}
+                >
+                    <Text style={styles.unsupportedTitle}>
+                        Organizer not supported
+                    </Text>
+                    <Text style={styles.unsupportedText}>
+                        {profileState.error?.message ??
+                            'This event organizer is not supported yet.'}
+                    </Text>
+                    <TouchableOpacity
+                        style={styles.unsupportedBtn}
+                        onPress={() => router.back()}
+                    >
+                        <Text style={styles.unsupportedBtnText}>
+                            Back to events
+                        </Text>
+                    </TouchableOpacity>
+                </View>
+            </View>
+        );
+    }
 
     return (
-        <View style={styles.container}>
+        <View ref={rootRef} onLayout={measureDropdown} style={styles.container}>
             <StatusBar style="dark" />
             {/* Header */}
             <View style={[styles.header, { paddingTop: insets.top + 12 }]}>
@@ -504,6 +708,11 @@ export default function CheckInScreen() {
                     <TouchableOpacity onPress={() => router.back()} style={styles.backBtn}>
                         <Text style={styles.backText}>← Back</Text>
                     </TouchableOpacity>
+                    <View style={styles.headerCenter}>
+                        <Text style={styles.organizerName} numberOfLines={1}>
+                            {profile.name}
+                        </Text>
+                    </View>
                     <View style={styles.headerRight}>
                         <View
                             style={[
@@ -539,23 +748,13 @@ export default function CheckInScreen() {
                 </View>
             )}
 
-            <FlatList
-                data={activityLog}
-                keyExtractor={(item) => item.id.toString()}
+            <ScrollView
+                style={styles.controlsScroll}
+                contentContainerStyle={styles.controls}
                 keyboardShouldPersistTaps="handled"
-                keyboardDismissMode={Platform.OS === 'ios' ? 'interactive' : 'on-drag'}
-                ListHeaderComponentStyle={styles.listHeader}
-                refreshControl={
-                    <RefreshControl
-                        refreshing={isRefreshing}
-                        onRefresh={handleRefresh}
-                        enabled={isOnline}
-                        tintColor="#111827"
-                        colors={['#111827']}
-                    />
-                }
-                ListHeaderComponent={
-                    <View style={styles.controls}>
+                onScroll={searchResults.length > 0 ? measureDropdown : undefined}
+                scrollEventThrottle={32}
+            >
                         <View
                             style={[
                                 styles.rosterBanner,
@@ -573,9 +772,9 @@ export default function CheckInScreen() {
                                 {rosterStatus === 'loading'
                                     ? `Downloading guest list…${progressLabel ? ` ${progressLabel}` : ''}`
                                     : rosterStatus === 'ready'
-                                      ? `Roster ready · ${cachedGuestCount.toLocaleString()} guests and ${cachedStaffCount.toLocaleString()} staff cached`
+                                      ? `Roster ready · ${rosterSummary}`
                                       : rosterStatus === 'cached'
-                                        ? `Using cached roster · ${cachedGuestCount.toLocaleString()} guests and ${cachedStaffCount.toLocaleString()} staff${isRosterSyncing ? ' · refreshing…' : ''}`
+                                        ? `Using cached roster · ${rosterSummary}${isRosterSyncing ? ' · refreshing…' : ''}`
                                         : rosterStatus === 'missing'
                                           ? 'Guest list is not cached. Connect to the internet before scanning offline.'
                                           : 'Could not prepare the guest list. Pull to refresh.'}
@@ -595,13 +794,20 @@ export default function CheckInScreen() {
                         )}
 
                         {/* Manual Search */}
-                        <View style={styles.searchContainer}>
+                        {searchMode !== 'none' && (
+                        <View
+                            ref={searchBoxRef}
+                            onLayout={measureDropdown}
+                            style={styles.searchContainer}
+                        >
                             <View style={styles.searchBox}>
                                 <TextInput
                                     style={styles.searchInput}
                                     placeholder={
                                         isOnline
-                                            ? 'Search guest name, email, phone, or code...'
+                                            ? supportsStaff
+                                                ? 'Search guest name, email, phone, or code...'
+                                                : 'Search guest name or code...'
                                             : 'Search cached guests...'
                                     }
                                     value={searchQuery}
@@ -609,14 +815,14 @@ export default function CheckInScreen() {
                                     autoCapitalize="none"
                                     returnKeyType="search"
                                     onSubmitEditing={() =>
-                                        searchQuery.trim().length >= 3 &&
+                                        searchQuery.trim().length >= minimumSearchLength &&
                                         openVerification(searchQuery, { field: 'q' })
                                     }
                                 />
                                 <TouchableOpacity
                                     style={styles.searchIcon}
                                     onPress={() =>
-                                        searchQuery.trim().length >= 3 &&
+                                        searchQuery.trim().length >= minimumSearchLength &&
                                         openVerification(searchQuery, { field: 'q' })
                                     }
                                     hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
@@ -633,70 +839,8 @@ export default function CheckInScreen() {
                                 />
                             )}
 
-                            {/* Search Dropdown */}
-                            {searchResults.length > 0 && (
-                                <View style={styles.dropdown}>
-                                    {searchResults.map((guest) => (
-                                        <TouchableOpacity
-                                            key={guest.id}
-                                            style={styles.dropdownItem}
-                                            onPress={() =>
-                                                openVerification(
-                                                    guest.unique_code ||
-                                                        guest.ticket_number,
-                                                    { kind: 'guest' }
-                                                )
-                                            }
-                                        >
-                                            <View style={styles.dropdownLeft}>
-                                                <Text
-                                                    style={styles.dropdownName}
-                                                    numberOfLines={1}
-                                                >
-                                                    {guest.names ?? guest.adult_names}
-                                                </Text>
-                                                <Text
-                                                    style={styles.dropdownMeta}
-                                                    numberOfLines={1}
-                                                >
-                                                    {[guest.email, guest.phone]
-                                                        .filter(Boolean)
-                                                        .join(' · ') ||
-                                                        guest.ticket_number}
-                                                </Text>
-                                                <View style={styles.badgeRow}>
-                                                    {guest.is_checked_in_today && (
-                                                        <Text style={styles.checkedInBadge}>
-                                                            ✓ Checked in
-                                                        </Text>
-                                                    )}
-                                                    {guest.has_received_gift_today && (
-                                                        <Text style={styles.giftBadge}>
-                                                            🎁 Gift collected
-                                                        </Text>
-                                                    )}
-                                                    {!guest.is_checked_in_today &&
-                                                        !guest.has_received_gift_today && (
-                                                            <Text style={styles.pendingBadge}>
-                                                                Not checked in
-                                                            </Text>
-                                                        )}
-                                                </View>
-                                            </View>
-                                            <View
-                                                style={[
-                                                    styles.dropdownDot,
-                                                    {
-                                                        backgroundColor:
-                                                            guest.category_color || '#6B7280',
-                                                    },
-                                                ]}
-                                            />
-                                        </TouchableOpacity>
-                                    ))}
-                                </View>
-                            )}
                         </View>
+                        )}
 
                         {/* Scan Button */}
                         <TouchableOpacity
@@ -758,8 +902,25 @@ export default function CheckInScreen() {
                             </View>
                         </View>
 
-                        <Text style={styles.sectionTitle}>Today&apos;s Check-ins</Text>
-                    </View>
+                        <Text style={styles.sectionTitle}>
+                            {isLifetime ? 'Accredited Guests' : "Today's Check-ins"}
+                        </Text>
+            </ScrollView>
+
+            <FlatList
+                style={styles.activityList}
+                data={activityLog}
+                keyExtractor={(item) => item.id.toString()}
+                keyboardShouldPersistTaps="handled"
+                keyboardDismissMode={Platform.OS === 'ios' ? 'interactive' : 'on-drag'}
+                refreshControl={
+                    <RefreshControl
+                        refreshing={isRefreshing}
+                        onRefresh={handleRefresh}
+                        enabled={isOnline}
+                        tintColor="#111827"
+                        colors={['#111827']}
+                    />
                 }
                 renderItem={({ item }) => (
                     <View style={styles.activityRow}>
@@ -785,16 +946,91 @@ export default function CheckInScreen() {
                     </View>
                 )}
                 ListEmptyComponent={
-                    <Text style={styles.emptyText}>No check-ins yet for today.</Text>
+                    <Text style={styles.emptyText}>
+                        {isLifetime
+                            ? 'No guests accredited yet.'
+                            : 'No check-ins yet for today.'}
+                    </Text>
                 }
                 contentContainerStyle={{ paddingBottom: insets.bottom + 32 }}
             />
+
+            {/* Search Dropdown: rendered above the check-in list, outside the
+                FlatList, so vertical drags scroll the dropdown itself on Android. */}
+            {searchResults.length > 0 && dropdownFrame && (
+                <ScrollView
+                    style={[
+                        styles.dropdown,
+                        {
+                            top: dropdownFrame.top,
+                            left: dropdownFrame.left,
+                            width: dropdownFrame.width,
+                            maxHeight: dropdownFrame.maxHeight,
+                        },
+                    ]}
+                    keyboardShouldPersistTaps="handled"
+                    keyboardDismissMode="on-drag"
+                    showsVerticalScrollIndicator
+                >
+                    {guestMemberRows(searchResults, searchQuery).map((row) => (
+                        <TouchableOpacity
+                            key={row.key}
+                            style={styles.dropdownItem}
+                            onPress={() =>
+                                openVerification(row.code, { kind: 'guest' })
+                            }
+                        >
+                            <View style={styles.dropdownLeft}>
+                                <Text style={styles.dropdownName} numberOfLines={1}>
+                                    {row.title}
+                                </Text>
+                                <Text style={styles.dropdownMeta} numberOfLines={1}>
+                                    {row.subtitle}
+                                </Text>
+                                <View style={styles.badgeRow}>
+                                    {row.checkedIn && (
+                                        <Text style={styles.checkedInBadge}>
+                                            {isLifetime ? '✓ Accredited' : '✓ Checked in'}
+                                        </Text>
+                                    )}
+                                    {!row.card &&
+                                        supportsGifts &&
+                                        row.guest.has_received_gift_today && (
+                                        <Text style={styles.giftBadge}>
+                                            🎁 Gift collected
+                                        </Text>
+                                    )}
+                                    {!row.checkedIn &&
+                                        (!supportsGifts ||
+                                            !row.guest.has_received_gift_today) && (
+                                            <Text style={styles.pendingBadge}>
+                                                {isLifetime
+                                                    ? 'Not accredited'
+                                                    : 'Not checked in'}
+                                            </Text>
+                                        )}
+                                </View>
+                            </View>
+                            <View
+                                style={[
+                                    styles.dropdownDot,
+                                    {
+                                        backgroundColor:
+                                            row.guest.category_color || '#6B7280',
+                                    },
+                                ]}
+                            />
+                        </TouchableOpacity>
+                    ))}
+                </ScrollView>
+            )}
 
             {autoResult && (
                 <ResultModal
                     success={autoResult.success}
                     message={autoResult.message}
                     guest={autoResult.guest}
+                    lifetime={isLifetime}
                     onClose={() => setAutoResult(null)}
                 />
             )}
@@ -864,10 +1100,17 @@ export default function CheckInScreen() {
 // Emil Kowalski inspired styles
 const styles = StyleSheet.create({
     container: { flex: 1, backgroundColor: '#F3F4F6' },
+    unsupportedCard: { paddingHorizontal: 24, alignItems: 'center', gap: 12 },
+    unsupportedTitle: { fontSize: 20, fontWeight: '700', color: '#111827', textAlign: 'center' },
+    unsupportedText: { fontSize: 14, lineHeight: 21, color: '#6B7280', textAlign: 'center' },
+    unsupportedBtn: { marginTop: 8, paddingVertical: 13, paddingHorizontal: 24, borderRadius: 12, backgroundColor: '#111827' },
+    unsupportedBtnText: { fontSize: 14, fontWeight: '700', color: '#FFF' },
     header: { paddingHorizontal: 16, paddingBottom: 12, backgroundColor: '#FFF', borderBottomWidth: 1, borderBottomColor: '#E5E7EB' },
     headerInner: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', width: '100%', maxWidth: 720, alignSelf: 'center' },
     backBtn: { padding: 8 },
     backText: { fontSize: 16, color: '#111827', fontWeight: '600' },
+    headerCenter: { flex: 1, alignItems: 'center', paddingHorizontal: 8 },
+    organizerName: { fontSize: 14, fontWeight: '700', color: '#374151' },
     headerRight: { flexDirection: 'row', alignItems: 'center', gap: 12 },
     statusPill: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 12, paddingVertical: 6, borderRadius: 999 },
     statusDot: { width: 8, height: 8, borderRadius: 4, marginRight: 6 },
@@ -878,10 +1121,9 @@ const styles = StyleSheet.create({
         borderBottomWidth: 1, borderBottomColor: '#BFDBFE',
     },
     syncText: { color: '#1D4ED8', fontSize: 13, fontWeight: '600' },
-    // Keep the search dropdown above the rows on iOS, where paint order follows
-    // sibling order instead of Android's elevation.
-    listHeader: { zIndex: 10 },
-    controls: { padding: 16, width: '100%', maxWidth: 720, alignSelf: 'center', zIndex: 10 },
+    controlsScroll: { flexGrow: 0, flexShrink: 1 },
+    controls: { padding: 16, paddingBottom: 0, width: '100%', maxWidth: 720, alignSelf: 'center' },
+    activityList: { flex: 1, minHeight: 150 },
     rosterBanner: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, padding: 12, borderRadius: 12, marginBottom: 8, borderWidth: 1 },
     rosterLoading: { backgroundColor: '#EFF6FF', borderColor: '#BFDBFE' },
     rosterReady: { backgroundColor: '#F0FDF4', borderColor: '#BBF7D0' },
@@ -890,14 +1132,12 @@ const styles = StyleSheet.create({
     lastSyncedText: { fontSize: 12, color: '#6B7280', textAlign: 'center', marginBottom: 12 },
     offlineBanner: { backgroundColor: '#FEF3C7', padding: 12, borderRadius: 12, marginBottom: 16, borderWidth: 1, borderColor: '#FDE68A' },
     offlineBannerText: { color: '#92400E', fontSize: 13, fontWeight: '600', textAlign: 'center' },
-    // zIndex on the container too: iOS paints siblings in order, so without it
-    // the "Open QR Scanner" button below would sit on top of the dropdown.
-    searchContainer: { position: 'relative', marginBottom: 16, zIndex: 10 },
+    searchContainer: { marginBottom: 16 },
     searchBox: { flexDirection: 'row', alignItems: 'center' },
     searchInput: { backgroundColor: '#FFF', paddingVertical: 16, paddingHorizontal: 16, borderRadius: 12, borderWidth: 1, borderColor: '#E5E7EB', fontSize: 16, color: '#111827', flex: 1 },
     searchIcon: { padding: 12, justifyContent: 'center', alignItems: 'center' },
     searchSpinner: { position: 'absolute', right: 52, top: 18 },
-    dropdown: { position: 'absolute', top: 56, left: 0, right: 0, backgroundColor: '#FFF', borderRadius: 12, borderWidth: 1, borderColor: '#E5E7EB', zIndex: 10, shadowColor: '#000', shadowOpacity: 0.1, shadowRadius: 8, shadowOffset: { width: 0, height: 4 }, elevation: 4 },
+    dropdown: { position: 'absolute', maxHeight: 320, backgroundColor: '#FFF', borderRadius: 12, borderWidth: 1, borderColor: '#E5E7EB', zIndex: 20, shadowColor: '#000', shadowOpacity: 0.1, shadowRadius: 8, shadowOffset: { width: 0, height: 4 }, elevation: 12 },
     dropdownItem: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', padding: 16, borderBottomWidth: 1, borderBottomColor: '#F3F4F6' },
     dropdownLeft: { flex: 1, paddingRight: 12 },
     dropdownName: { fontSize: 15, fontWeight: '600', color: '#111827' },

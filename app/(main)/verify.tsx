@@ -1,6 +1,7 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
     ActivityIndicator,
+    Image,
     ScrollView,
     StyleSheet,
     Text,
@@ -13,19 +14,25 @@ import { useLocalSearchParams, useRouter } from 'expo-router';
 import * as Haptics from 'expo-haptics';
 import NetInfo from '@react-native-community/netinfo';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import type { GuestSummary, StaffSummary } from '@/types';
+import type { GuestSummary, OrganizerPassCard, StaffSummary } from '@/types';
 import {
+    getOrganizerContextOptions,
     lookupOrganizerGuestByCode,
     lookupOrganizerGuests,
     lookupOrganizerStaff,
     OrganizerApiError,
+    type RecipeContextValue,
 } from '@/services/organizerApi';
 import {
+    cacheContextOptions,
     cacheGuest,
     cacheStaff,
     findLocalGuestByTicket,
     findLocalStaffByCode,
+    getCachedContextOptions,
+    getSelectedContext,
     searchLocalGuests,
+    setSelectedContext as persistSelectedContext,
 } from '@/services/database';
 import {
     ActionResult,
@@ -34,6 +41,17 @@ import {
     performStaffCheckIn,
     refreshGuestStatus,
 } from '@/services/actions';
+import { resolveOrganizerProfileForEvent } from '@/services/organizerProfiles';
+import { ensureOrganizerProfileForEvent } from '@/services/organizerProfileSwitch';
+import { extractOrganizerCode } from '@/services/organizerCommon';
+import { printOrganizerSlip } from '@/services/terminalHardware';
+import {
+    defaultGuestCardToken,
+    guestCardTokenForQuery,
+    isCardUnavailable,
+    markGuestCardAccredited,
+    resolveGuestCard,
+} from '@/services/guestMembers';
 
 type Resolution =
     | { kind: 'loading' }
@@ -71,8 +89,37 @@ export default function VerifyScreen() {
     const insets = useSafeAreaInsets();
     const parsedEventId = Number.parseInt(eventIdParam ?? '', 10);
     const eventId = Number.isFinite(parsedEventId) ? parsedEventId : 0;
-    const scannedCode = (code ?? '').trim();
     const isSearchQuery = field === 'q';
+    const scannedCode = isSearchQuery
+        ? (code ?? '').trim()
+        : extractOrganizerCode(code ?? '');
+
+    const profileState = useMemo(() => {
+        try {
+            return {
+                profile: resolveOrganizerProfileForEvent(eventId),
+                error: null as Error | null,
+            };
+        } catch (error) {
+            return {
+                profile: null,
+                error:
+                    error instanceof Error
+                        ? error
+                        : new Error(
+                              'This event organizer is not supported yet.'
+                          ),
+            };
+        }
+    }, [eventId]);
+    const profile = profileState.profile;
+    const isLifetime = profile?.accreditationScope === 'lifetime';
+    const supportsStaff = profile?.supportsStaff ?? false;
+    const supportsGifts = profile?.supportsGifts ?? false;
+    const contextEntries = useMemo(
+        () => Object.entries(profile?.recipe.context_options ?? {}),
+        [profile]
+    );
 
     const mountedRef = useRef(true);
     useEffect(() => {
@@ -85,10 +132,51 @@ export default function VerifyScreen() {
     const [isOnline, setIsOnline] = useState(true);
     const [resolution, setResolution] = useState<Resolution>({ kind: 'loading' });
     const [selectedGuest, setSelectedGuest] = useState<GuestSummary | null>(null);
+    const [selectedCardToken, setSelectedCardToken] = useState<string | null>(null);
     const [busy, setBusy] = useState<BusyAction>(null);
     const [outcome, setOutcome] = useState<ActionResult | null>(null);
     const [errorMessage, setErrorMessage] = useState<string | null>(null);
+    const [printNotice, setPrintNotice] = useState<{
+        state: 'printing' | 'printed' | 'failed';
+        message: string;
+        /** The slip this notice belongs to; hidden if the result changes. */
+        print: Record<string, unknown>;
+    } | null>(null);
     const [staffName, setStaffName] = useState('');
+    const printingRef = useRef(false);
+
+    const sendSlipToPrinter = async (
+        printPayload: Record<string, unknown>
+    ) => {
+        // Ignore a second tap while a slip is still being sent.
+        if (printingRef.current) return;
+        printingRef.current = true;
+        setPrintNotice({
+            state: 'printing',
+            message: 'Sending slip to printer…',
+            print: printPayload,
+        });
+        const printOutcome = await printOrganizerSlip(printPayload);
+        printingRef.current = false;
+        if (!mountedRef.current) return;
+        setPrintNotice(
+            printOutcome.message
+                ? {
+                      state: printOutcome.printed ? 'printed' : 'failed',
+                      message: printOutcome.message,
+                      print: printPayload,
+                  }
+                : null
+        );
+    };
+    const [contextOptions, setContextOptions] = useState<
+        Record<string, RecipeContextValue[]>
+    >({});
+    const [selectedContext, setSelectedContext] = useState<
+        Record<string, RecipeContextValue | null>
+    >({});
+    const [contextLoading, setContextLoading] = useState(false);
+    const [contextError, setContextError] = useState<string | null>(null);
 
     useEffect(() => {
         const unsubscribe = NetInfo.addEventListener((state) => {
@@ -99,19 +187,147 @@ export default function VerifyScreen() {
         return () => unsubscribe();
     }, []);
 
+    // Load selectable organizer context (for example accreditation points)
+    // from the cached copy immediately, then refresh it when online. The
+    // selection is persisted per organizer database so it survives restarts
+    // and offline scans.
+    useEffect(() => {
+        // Organizers without selectable context use the initial empty state;
+        // there is nothing to load or reset.
+        if (!profile || contextEntries.length === 0) return;
+        let active = true;
+
+        const loadContext = async () => {
+            setContextLoading(true);
+            setContextError(null);
+            try {
+                await ensureOrganizerProfileForEvent(eventId);
+            } catch (error) {
+                if (active) {
+                    setContextLoading(false);
+                    setContextError(errorText(error));
+                }
+                return;
+            }
+
+            for (const [key] of contextEntries) {
+                try {
+                    const cached = await getCachedContextOptions(key);
+                    const stored = await getSelectedContext(key);
+                    if (active) {
+                        setContextOptions((previous) => ({
+                            ...previous,
+                            [key]: cached,
+                        }));
+                        if (stored) {
+                            setSelectedContext((previous) => ({
+                                ...previous,
+                                [key]: stored,
+                            }));
+                        }
+                    }
+
+                    if (isOnline) {
+                        try {
+                            const fresh = await getOrganizerContextOptions(key);
+                            await cacheContextOptions(key, fresh);
+                            if (!active) return;
+                            setContextOptions((previous) => ({
+                                ...previous,
+                                [key]: fresh,
+                            }));
+                            if (
+                                stored &&
+                                !fresh.some(
+                                    (item) =>
+                                        String(item.value) ===
+                                        String(stored.value)
+                                )
+                            ) {
+                                setSelectedContext((previous) => ({
+                                    ...previous,
+                                    [key]: null,
+                                }));
+                            }
+                        } catch (error) {
+                            if (cached.length === 0 && active) {
+                                setContextError(errorText(error));
+                            }
+                        }
+                    } else if (cached.length === 0 && active) {
+                        setContextError(
+                            'No saved options on this device. Connect to the internet and refresh before accrediting.'
+                        );
+                    }
+                } catch (error) {
+                    if (active) setContextError(errorText(error));
+                }
+            }
+            if (active) setContextLoading(false);
+        };
+
+        void loadContext();
+        return () => {
+            active = false;
+        };
+    }, [contextEntries, eventId, isOnline, profile]);
+
+    const selectContextOption = async (
+        key: string,
+        option: RecipeContextValue
+    ) => {
+        setSelectedContext((previous) => ({ ...previous, [key]: option }));
+        try {
+            await persistSelectedContext(key, option);
+        } catch (error) {
+            setContextError(errorText(error));
+        }
+    };
+
+    const missingRequiredContext = useMemo(
+        () =>
+            contextEntries
+                .filter(
+                    ([key, option]) =>
+                        option.required && !selectedContext[key]
+                )
+                .map(([key, option]) => ({ key, label: option.label })),
+        [contextEntries, selectedContext]
+    );
+
+    const checkInContext = useMemo(() => {
+        const values: Record<string, unknown> = {};
+        for (const [key, selected] of Object.entries(selectedContext)) {
+            if (selected) values[key] = selected.value;
+        }
+        return values;
+    }, [selectedContext]);
+
     const resolve = useCallback(async () => {
         setResolution({ kind: 'loading' });
         setOutcome(null);
         setErrorMessage(null);
+        setPrintNotice(null);
         setSelectedGuest(null);
+        setSelectedCardToken(null);
 
         if (!scannedCode) {
             setResolution({ kind: 'not_found', message: 'No QR value was received.' });
             return;
         }
 
+        try {
+            await ensureOrganizerProfileForEvent(eventId);
+        } catch (error) {
+            if (mountedRef.current) {
+                setResolution({ kind: 'error', message: errorText(error) });
+            }
+            return;
+        }
+
         const looksLikeStaff =
-            kind === 'staff' || STAFF_CODE_PATTERN.test(scannedCode);
+            supportsStaff &&
+            (kind === 'staff' || STAFF_CODE_PATTERN.test(scannedCode));
 
         try {
             if (isOnline) {
@@ -134,6 +350,9 @@ export default function VerifyScreen() {
                     if (!mountedRef.current) return;
                     if (matches.length === 1) {
                         setSelectedGuest(matches[0]);
+                        setSelectedCardToken(
+                            guestCardTokenForQuery(matches[0], scannedCode)
+                        );
                         setResolution({ kind: 'guest', guest: matches[0] });
                     } else {
                         setResolution({ kind: 'ambiguous', matches });
@@ -141,7 +360,7 @@ export default function VerifyScreen() {
                     return;
                 }
 
-                if (!looksLikeStaff) {
+                if (!looksLikeStaff && supportsStaff) {
                     const staff = await lookupOrganizerStaff(scannedCode);
                     if (staff) {
                         await cacheStaff(staff);
@@ -152,7 +371,9 @@ export default function VerifyScreen() {
 
                 setResolution({
                     kind: 'not_found',
-                    message: `No guest or staff member matches “${scannedCode}”.`,
+                    message: supportsStaff
+                        ? `No guest or staff member matches “${scannedCode}”.`
+                        : `No guest matches “${scannedCode}”.`,
                 });
                 return;
             }
@@ -171,6 +392,9 @@ export default function VerifyScreen() {
                 if (matches.length === 1) {
                     if (mountedRef.current) {
                         setSelectedGuest(matches[0]);
+                        setSelectedCardToken(
+                            guestCardTokenForQuery(matches[0], scannedCode)
+                        );
                         setResolution({ kind: 'guest', guest: matches[0] });
                     }
                     return;
@@ -186,13 +410,14 @@ export default function VerifyScreen() {
                 if (guest) {
                     if (mountedRef.current) {
                         setSelectedGuest(guest);
+                        setSelectedCardToken(defaultGuestCardToken(guest));
                         setResolution({ kind: 'guest', guest });
                     }
                     return;
                 }
             }
 
-            if (!looksLikeStaff) {
+            if (!looksLikeStaff && supportsStaff) {
                 const staff = await findLocalStaffByCode(scannedCode);
                 if (staff) {
                     if (mountedRef.current) setResolution({ kind: 'staff', staff });
@@ -210,13 +435,15 @@ export default function VerifyScreen() {
             if (error instanceof OrganizerApiError && error.status === 404) {
                 setResolution({
                     kind: 'not_found',
-                    message: `No guest or staff member matches “${scannedCode}”.`,
+                    message: supportsStaff
+                        ? `No guest or staff member matches “${scannedCode}”.`
+                        : `No guest matches “${scannedCode}”.`,
                 });
             } else {
                 setResolution({ kind: 'error', message: errorText(error) });
             }
         }
-    }, [isOnline, isSearchQuery, kind, scannedCode]);
+    }, [eventId, isOnline, isSearchQuery, kind, scannedCode, supportsStaff]);
 
     useEffect(() => {
         const timer = setTimeout(() => void resolve(), 0);
@@ -229,10 +456,12 @@ export default function VerifyScreen() {
         if (busy) return;
         setBusy(action);
         setErrorMessage(null);
+        setPrintNotice(null);
         setOutcome(null);
 
         try {
             let result: ActionResult;
+            let checkedCardToken: string | null = null;
 
             if (action === 'staff') {
                 if (resolution.kind !== 'staff') return;
@@ -249,13 +478,19 @@ export default function VerifyScreen() {
                         : selectedGuest;
                 if (!guest) return;
                 const uniqueCode = guest.unique_code || guest.ticket_number;
+                const selectedCard = resolveGuestCard(
+                    guest,
+                    selectedCardToken
+                );
                 result =
                     action === 'checkin'
                         ? await performGuestCheckIn({
-                            guestId: guest.id,
-                            uniqueCode,
+                            guestId: selectedCard ? undefined : guest.id,
+                            uniqueCode: selectedCard?.token ?? uniqueCode,
                             eventId,
                             online: isOnline,
+                            context: checkInContext,
+                            card: selectedCard,
                         })
                         : await performGiftCollection({
                             guestId: guest.id,
@@ -263,14 +498,48 @@ export default function VerifyScreen() {
                             eventId,
                             online: isOnline,
                         });
+                if (action === 'checkin' && selectedCard) {
+                    checkedCardToken = selectedCard.token;
+                }
             }
 
             if (!mountedRef.current) return;
             setOutcome(result);
 
+            if (result.print) {
+                void sendSlipToPrinter(result.print);
+            }
+
             if (result.guest) {
-                setSelectedGuest(result.guest);
-                setResolution({ kind: 'guest', guest: result.guest });
+                const previousGuest =
+                    resolution.kind === 'guest'
+                        ? resolution.guest
+                        : selectedGuest;
+                let mergedGuest: GuestSummary = {
+                    ...result.guest,
+                    cards: result.guest.cards ?? previousGuest?.cards,
+                    active_card:
+                        result.guest.active_card ??
+                        previousGuest?.active_card ??
+                        null,
+                };
+                if (checkedCardToken) {
+                    mergedGuest = markGuestCardAccredited(
+                        mergedGuest,
+                        checkedCardToken
+                    );
+                }
+                await cacheGuest(mergedGuest);
+                setSelectedGuest(mergedGuest);
+                if (
+                    selectedCardToken &&
+                    !(mergedGuest.cards ?? []).some(
+                        (card) => card.token === selectedCardToken
+                    )
+                ) {
+                    setSelectedCardToken(defaultGuestCardToken(mergedGuest));
+                }
+                setResolution({ kind: 'guest', guest: mergedGuest });
             }
             if (result.staff) {
                 setResolution({ kind: 'staff', staff: result.staff });
@@ -307,6 +576,11 @@ export default function VerifyScreen() {
             if (!mountedRef.current) return;
             await cacheGuest(latest);
             setSelectedGuest(latest);
+            setSelectedCardToken((current) =>
+                latest.cards?.some((card) => card.token === current)
+                    ? current
+                    : defaultGuestCardToken(latest)
+            );
             setResolution({ kind: 'guest', guest: latest });
         } catch (error) {
             if (mountedRef.current) setErrorMessage(errorText(error));
@@ -317,9 +591,18 @@ export default function VerifyScreen() {
 
     const selectGuest = (guest: GuestSummary) => {
         setSelectedGuest(guest);
+        setSelectedCardToken(guestCardTokenForQuery(guest, scannedCode));
         setResolution({ kind: 'guest', guest });
         setOutcome(null);
         setErrorMessage(null);
+        setPrintNotice(null);
+    };
+
+    const selectCard = (card: OrganizerPassCard) => {
+        setSelectedCardToken(card.token);
+        setOutcome(null);
+        setErrorMessage(null);
+        setPrintNotice(null);
     };
 
     const renderHeader = () => (
@@ -353,8 +636,86 @@ export default function VerifyScreen() {
         </View>
     );
 
+    if (!profile) {
+        return (
+            <View style={styles.container}>
+                <StatusBar style="dark" />
+                {renderHeader()}
+                <View style={styles.content}>
+                    <View style={styles.card}>
+                        <Text style={styles.cardEyebrow}>
+                            Organizer not supported
+                        </Text>
+                        <Text style={styles.name}>
+                            This event cannot be opened
+                        </Text>
+                        <Text style={styles.helperText}>
+                            {profileState.error?.message ??
+                                'This event organizer is not supported yet.'}
+                        </Text>
+                        <TouchableOpacity
+                            style={styles.primaryBtn}
+                            onPress={() => router.back()}
+                        >
+                            <Text style={styles.primaryBtnText}>
+                                Back to events
+                            </Text>
+                        </TouchableOpacity>
+                    </View>
+                </View>
+            </View>
+        );
+    }
+
+    const renderPrintSlip = (print: Record<string, unknown>) => {
+        const labels: Record<string, string> = {
+            guest_name: 'Guest',
+            accreditation_point_name: 'Point',
+            package_type: 'Package',
+            package_days: 'Package days',
+            family_size: 'Family size',
+            card_used_value: 'Card used',
+            date_time: 'Date / time',
+        };
+        const rows = Object.entries(print).filter(
+            ([key, value]) =>
+                value !== null &&
+                value !== undefined &&
+                value !== '' &&
+                !['logo_url', 'photo_url'].includes(key) &&
+                (typeof value === 'string' ||
+                    typeof value === 'number' ||
+                    typeof value === 'boolean')
+        );
+        if (rows.length === 0) return null;
+        return (
+            <View style={styles.printSlip}>
+                <Text style={styles.printTitle}>Print slip data</Text>
+                {rows.map(([key, value]) => (
+                    <View key={key} style={styles.printRow}>
+                        <Text style={styles.printLabel}>
+                            {labels[key] ??
+                                key
+                                    .replace(/_/g, ' ')
+                                    .replace(/\b\w/g, (char) =>
+                                        char.toUpperCase()
+                                    )}
+                        </Text>
+                        <Text style={styles.printValue}>{String(value)}</Text>
+                    </View>
+                ))}
+            </View>
+        );
+    };
+
     const renderOutcome = () => {
         if (!outcome) return null;
+        const printPayload = outcome.print ?? null;
+        const notice =
+            printPayload && printNotice?.print === printPayload
+                ? printNotice
+                : null;
+        const isPrinting = notice?.state === 'printing';
         const tone =
             outcome.status === 'success'
                 ? styles.bannerSuccess
@@ -371,29 +732,347 @@ export default function VerifyScreen() {
                           : 'Queued'}
                 </Text>
                 <Text style={styles.bannerText}>{outcome.message}</Text>
+                {printPayload ? renderPrintSlip(printPayload) : null}
+                {notice ? (
+                    <Text
+                        style={[
+                            styles.bannerText,
+                            {
+                                marginTop: 8,
+                                fontWeight: '600',
+                                color:
+                                    notice.state === 'failed'
+                                        ? '#B91C1C'
+                                        : '#15803D',
+                            },
+                        ]}
+                    >
+                        {notice.message}
+                    </Text>
+                ) : null}
+                {printPayload ? (
+                    <TouchableOpacity
+                        style={[
+                            styles.reprintBtn,
+                            isPrinting ? styles.reprintBtnDisabled : null,
+                        ]}
+                        disabled={isPrinting}
+                        onPress={() => void sendSlipToPrinter(printPayload)}
+                    >
+                        <Text
+                            style={[
+                                styles.reprintBtnText,
+                                isPrinting ? styles.reprintBtnTextDisabled : null,
+                            ]}
+                        >
+                            {isPrinting ? 'Printing…' : 'Reprint slip'}
+                        </Text>
+                    </TouchableOpacity>
+                ) : null}
+            </View>
+        );
+    };
+
+    const renderCardDetails = (card: OrganizerPassCard) => {
+        const title = card.name
+            ? `${card.name}${card.member_type ? ` · ${card.member_type}` : ''}`
+            : card.member_type ?? 'Pass card';
+        return (
+            <View style={styles.cardPassList}>
+                <View style={styles.cardPassHeader}>
+                    {card.photo_url ? (
+                        <Image
+                            source={{ uri: card.photo_url }}
+                            style={styles.memberThumb}
+                            resizeMode="cover"
+                        />
+                    ) : (
+                        <View
+                            style={[
+                                styles.memberThumb,
+                                styles.memberThumbPlaceholder,
+                            ]}
+                        >
+                            <Text style={styles.memberThumbInitial}>
+                                {title.trim().charAt(0).toUpperCase()}
+                            </Text>
+                        </View>
+                    )}
+                    <Text style={styles.cardPassTitle}>{title}</Text>
+                </View>
+            <View style={styles.cardPassMeta}>
+                {typeof card.used_days === 'number' ? (
+                    <Text style={styles.cardPassText}>
+                        Used {card.used_days} day{card.used_days === 1 ? '' : 's'}
+                    </Text>
+                ) : null}
+                {typeof card.remaining_days === 'number' ? (
+                    <Text style={styles.cardPassText}>
+                        {card.remaining_days} remaining
+                    </Text>
+                ) : null}
+                {card.can_accredit !== undefined ? (
+                    <Text
+                        style={[
+                            styles.cardPassText,
+                            card.can_accredit === false
+                                ? styles.cardPassBlocked
+                                : styles.cardPassOk,
+                        ]}
+                    >
+                        {card.can_accredit === false
+                            ? 'Cannot be accredited'
+                            : 'Can be accredited'}
+                    </Text>
+                ) : null}
+                {card.is_accredited !== undefined ? (
+                    <Text style={styles.cardPassText}>
+                        {card.is_accredited ? 'Accredited' : 'Not accredited'}
+                    </Text>
+                ) : null}
+            </View>
+                <Text style={styles.cardPassToken} selectable>
+                    {card.token}
+                </Text>
+            </View>
+        );
+    };
+
+    const renderContextSelector = () => {
+        if (contextEntries.length === 0) return null;
+        return (
+            <View style={styles.contextCard}>
+                {contextEntries.map(([key, option]) => {
+                    const options = contextOptions[key] ?? [];
+                    const selected = selectedContext[key] ?? null;
+                    return (
+                        <View key={key} style={styles.contextBlock}>
+                            <Text style={styles.contextLabel}>
+                                {option.label}
+                                {option.required ? ' *' : ''}
+                            </Text>
+                            {option.description ? (
+                                <Text style={styles.contextDescription}>
+                                    {option.description}
+                                </Text>
+                            ) : null}
+                            {contextLoading && options.length === 0 ? (
+                                <View style={styles.contextLoadingRow}>
+                                    <ActivityIndicator size="small" color="#6B7280" />
+                                    <Text style={styles.contextDescription}>
+                                        Loading {option.label.toLowerCase()} options…
+                                    </Text>
+                                </View>
+                            ) : options.length === 0 ? (
+                                <Text style={styles.contextError}>
+                                    {contextError ??
+                                        `No ${option.label.toLowerCase()} options available.`}
+                                </Text>
+                            ) : (
+                                <View style={styles.contextOptionsRow}>
+                                    {options.map((item) => {
+                                        const active =
+                                            selected !== null &&
+                                            String(selected.value) ===
+                                                String(item.value);
+                                        return (
+                                            <TouchableOpacity
+                                                key={String(item.value)}
+                                                style={[
+                                                    styles.contextOption,
+                                                    active
+                                                        ? styles.contextOptionActive
+                                                        : null,
+                                                ]}
+                                                onPress={() =>
+                                                    void selectContextOption(
+                                                        key,
+                                                        item
+                                                    )
+                                                }
+                                            >
+                                                <Text
+                                                    style={[
+                                                        styles.contextOptionText,
+                                                        active
+                                                            ? styles.contextOptionTextActive
+                                                            : null,
+                                                    ]}
+                                                >
+                                                    {item.label}
+                                                </Text>
+                                            </TouchableOpacity>
+                                        );
+                                    })}
+                                </View>
+                            )}
+                        </View>
+                    );
+                })}
+                {contextError && contextOptions[contextEntries[0][0]]?.length ? (
+                    <Text style={styles.contextError}>{contextError}</Text>
+                ) : null}
             </View>
         );
     };
 
     const renderGuest = (guest: GuestSummary) => {
         const uniqueCode = guest.unique_code || guest.ticket_number;
-        const checkedIn = guest.is_checked_in_today;
         const giftCollected = guest.has_received_gift_today ?? false;
         const isBusy = busy !== null;
+        const needsContext = missingRequiredContext.length > 0;
+        const activeCard = guest.active_card ?? null;
+        const cards = guest.cards ?? [];
+        const selectedCard = resolveGuestCard(guest, selectedCardToken);
+        const guestName = guest.names || guest.adult_names || '';
+        const cardName = selectedCard?.name?.trim() ?? '';
+        const primaryCode = (
+            guest.unique_code ||
+            guest.ticket_number ||
+            ''
+        ).trim().toLowerCase();
+        // The main guest's own card carries the guest name or the primary code.
+        const isFamilyMember = Boolean(
+            selectedCard &&
+                cardName &&
+                cardName.toLowerCase() !== guestName.trim().toLowerCase() &&
+                selectedCard.token.trim().toLowerCase() !== primaryCode
+        );
+        const displayName = isFamilyMember ? cardName : guestName;
+        // A family member without a photo must not show the main guest's photo.
+        const displayPhoto = isFamilyMember
+            ? selectedCard?.photo_url
+            : (guest.photo_url ?? selectedCard?.photo_url);
+        const checkedIn = selectedCard
+            ? isCardUnavailable(selectedCard)
+            : guest.is_checked_in_today;
+        const cannotCheckIn = checkedIn || isBusy || needsContext;
 
         return (
             <View style={styles.card}>
-                <Text style={styles.cardEyebrow}>Guest accreditation</Text>
-                <Text style={styles.name}>{guest.names || guest.adult_names}</Text>
+                <Text style={styles.cardEyebrow}>
+                    {isFamilyMember
+                        ? 'Family member accreditation'
+                        : 'Guest accreditation'}
+                </Text>
+                <Text style={[styles.name, styles.guestName]}>
+                    {displayName}
+                </Text>
 
-                <View style={styles.detailList}>
-                    <DetailRow label="Email" value={guest.email || '—'} />
-                    <DetailRow label="Phone" value={guest.phone || '—'} />
-                    <DetailRow label="Unique code" value={uniqueCode} mono />
-                    {guest.category_name ? (
-                        <DetailRow label="Category" value={guest.category_name} />
-                    ) : null}
-                </View>
+                {displayPhoto ? (
+                    <Image
+                        source={{ uri: displayPhoto }}
+                        style={styles.guestPhoto}
+                        resizeMode="cover"
+                    />
+                ) : isFamilyMember ? (
+                    <View
+                        style={[styles.guestPhoto, styles.guestPhotoPlaceholder]}
+                    >
+                        <Text style={styles.guestPhotoInitial}>
+                            {displayName.trim().charAt(0).toUpperCase() ||
+                                '?'}
+                        </Text>
+                    </View>
+                ) : (
+                    <View style={styles.detailList}>
+                        <DetailRow label="Email" value={guest.email || '—'} />
+                        <DetailRow label="Phone" value={guest.phone || '—'} />
+                        <DetailRow label="Unique code" value={uniqueCode} mono />
+                        {guest.category_name ? (
+                            <DetailRow
+                                label="Category"
+                                value={guest.category_name}
+                            />
+                        ) : null}
+                        {guest.package_type ? (
+                            <DetailRow
+                                label="Package"
+                                value={guest.package_type}
+                            />
+                        ) : null}
+                        {guest.booking_status ? (
+                            <DetailRow
+                                label="Booking status"
+                                value={guest.booking_status}
+                            />
+                        ) : null}
+                        {typeof guest.used_days === 'number' ? (
+                            <DetailRow
+                                label="Days used"
+                                value={String(guest.used_days)}
+                            />
+                        ) : null}
+                        {typeof guest.remaining_days === 'number' ? (
+                            <DetailRow
+                                label="Days remaining"
+                                value={String(guest.remaining_days)}
+                            />
+                        ) : null}
+                        {guest.can_accredit !== undefined ? (
+                            <DetailRow
+                                label="Can be accredited"
+                                value={guest.can_accredit ? 'Yes' : 'No'}
+                            />
+                        ) : null}
+                    </View>
+                )}
+
+                {cards.length > 0 ? (
+                    <View style={styles.cardsBlock}>
+                        <Text style={styles.activeCardEyebrow}>
+                            Family members ({cards.length})
+                        </Text>
+                        <Text style={styles.helperText}>
+                            Select the member to accredit. Each member is
+                            accredited separately.
+                        </Text>
+                        {cards.map((card) => {
+                            const selected =
+                                selectedCard?.token === card.token;
+                            const unavailable = isCardUnavailable(card);
+                            return (
+                                <TouchableOpacity
+                                    key={card.token}
+                                    activeOpacity={0.8}
+                                    disabled={isBusy}
+                                    onPress={() => selectCard(card)}
+                                    style={[
+                                        styles.cardPassRow,
+                                        selected
+                                            ? styles.cardPassActive
+                                            : null,
+                                    ]}
+                                >
+                                    {renderCardDetails(card)}
+                                    <Text
+                                        style={[
+                                            styles.cardPassText,
+                                            unavailable
+                                                ? styles.cardPassBlocked
+                                                : selected
+                                                  ? styles.cardPassOk
+                                                  : null,
+                                        ]}
+                                    >
+                                        {unavailable
+                                            ? 'Accredited / unavailable'
+                                            : selected
+                                              ? 'Selected'
+                                              : 'Tap to select'}
+                                    </Text>
+                                </TouchableOpacity>
+                            );
+                        })}
+                    </View>
+                ) : activeCard ? (
+                    <View style={styles.activeCardBox}>
+                        <Text style={styles.activeCardEyebrow}>
+                            Scanned card
+                        </Text>
+                        {renderCardDetails(activeCard)}
+                    </View>
+                ) : null}
 
                 <View style={styles.stateList}>
                     <View
@@ -409,28 +1088,34 @@ export default function VerifyScreen() {
                             ]}
                         >
                             {checkedIn
-                                ? `Checked in ${describeTime(guest.accredited_today)}`
-                                : 'Not checked in today'}
+                                ? `${isLifetime ? 'Accredited' : 'Checked in'} ${describeTime(guest.accredited_today)}`
+                                : isLifetime
+                                  ? 'Not accredited yet'
+                                  : 'Not checked in today'}
                         </Text>
                     </View>
-                    <View
-                        style={[
-                            styles.statePill,
-                            giftCollected ? styles.stateOn : styles.stateOff,
-                        ]}
-                    >
-                        <Text
+                    {supportsGifts && (
+                        <View
                             style={[
-                                styles.stateText,
-                                { color: giftCollected ? '#15803D' : '#6B7280' },
+                                styles.statePill,
+                                giftCollected ? styles.stateOn : styles.stateOff,
                             ]}
                         >
-                            {giftCollected
-                                ? `Gift collected ${describeTime(guest.gift_today)}`
-                                : 'No gift collected today'}
-                        </Text>
-                    </View>
+                            <Text
+                                style={[
+                                    styles.stateText,
+                                    { color: giftCollected ? '#15803D' : '#6B7280' },
+                                ]}
+                            >
+                                {giftCollected
+                                    ? `Gift collected ${describeTime(guest.gift_today)}`
+                                    : 'No gift collected today'}
+                            </Text>
+                        </View>
+                    )}
                 </View>
+
+                {renderContextSelector()}
 
                 {renderOutcome()}
                 {errorMessage ? (
@@ -443,44 +1128,54 @@ export default function VerifyScreen() {
                 <TouchableOpacity
                     style={[
                         styles.primaryBtn,
-                        checkedIn || isBusy ? styles.btnDisabled : null,
+                        cannotCheckIn ? styles.btnDisabled : null,
                     ]}
-                    disabled={checkedIn || isBusy}
+                    disabled={cannotCheckIn}
                     onPress={() => void runAction('checkin')}
                 >
                     {busy === 'checkin' ? (
                         <ActivityIndicator color="#FFF" />
                     ) : (
                         <Text style={styles.primaryBtnText}>
-                            {checkedIn ? 'Already checked in' : 'Check-In'}
+                            {needsContext
+                                ? `Select ${missingRequiredContext[0].label.toLowerCase()} first`
+                                : checkedIn
+                                  ? isLifetime
+                                      ? 'Already accredited'
+                                      : 'Already checked in'
+                                  : isLifetime
+                                    ? 'Accredit Guest'
+                                    : 'Check-In'}
                         </Text>
                     )}
                 </TouchableOpacity>
 
-                <TouchableOpacity
-                    style={[
-                        styles.secondaryBtn,
-                        giftCollected || isBusy ? styles.secondaryBtnDisabled : null,
-                    ]}
-                    disabled={giftCollected || isBusy}
-                    onPress={() => void runAction('gift')}
-                >
-                    {busy === 'gift' ? (
-                        <ActivityIndicator color="#00A98B" />
-                    ) : (
-                        <Text
-                            style={[
-                                styles.secondaryBtnText,
-                                giftCollected ? styles.secondaryBtnTextDisabled : null,
-                            ]}
-                        >
-                            {giftCollected ? 'Gift already collected' : 'Collect Gift'}
-                        </Text>
-                    )}
-                </TouchableOpacity>
+                {supportsGifts && (
+                    <TouchableOpacity
+                        style={[
+                            styles.secondaryBtn,
+                            giftCollected || isBusy ? styles.secondaryBtnDisabled : null,
+                        ]}
+                        disabled={giftCollected || isBusy}
+                        onPress={() => void runAction('gift')}
+                    >
+                        {busy === 'gift' ? (
+                            <ActivityIndicator color="#00A98B" />
+                        ) : (
+                            <Text
+                                style={[
+                                    styles.secondaryBtnText,
+                                    giftCollected ? styles.secondaryBtnTextDisabled : null,
+                                ]}
+                            >
+                                {giftCollected ? 'Gift already collected' : 'Collect Gift'}
+                            </Text>
+                        )}
+                    </TouchableOpacity>
+                )}
 
                 <View style={styles.inlineActions}>
-                    {isOnline && (
+                    {isOnline && supportsGifts && (
                         <TouchableOpacity
                             onPress={() => void refreshStatus()}
                             disabled={isBusy}
@@ -619,7 +1314,7 @@ export default function VerifyScreen() {
 
                 {resolution.kind === 'guest' && renderGuest(resolution.guest)}
 
-                {resolution.kind === 'staff' && renderStaff(resolution.staff)}
+                {resolution.kind === 'staff' && supportsStaff && renderStaff(resolution.staff)}
 
                 {resolution.kind === 'ambiguous' && (
                     <View style={styles.card}>
@@ -856,4 +1551,115 @@ const styles = StyleSheet.create({
     matchName: { fontSize: 16, fontWeight: '700', color: '#111827' },
     matchMeta: { fontSize: 13, color: '#6B7280' },
     matchCode: { fontSize: 13, color: '#374151', fontVariant: ['tabular-nums'] },
+    guestName: { marginBottom: 12 },
+    guestPhoto: {
+        width: '100%',
+        height: 300,
+        borderRadius: 12,
+        backgroundColor: '#F3F4F6',
+        marginBottom: 16,
+    },
+    guestPhotoPlaceholder: {
+        backgroundColor: '#E5E7EB',
+        alignItems: 'center',
+        justifyContent: 'center',
+    },
+    guestPhotoInitial: { fontSize: 96, fontWeight: '700', color: '#6B7280' },
+    activeCardBox: {
+        backgroundColor: '#EFF6FF',
+        borderWidth: 1,
+        borderColor: '#BFDBFE',
+        borderRadius: 12,
+        padding: 12,
+        marginBottom: 12,
+    },
+    cardsBlock: { marginBottom: 12 },
+    activeCardEyebrow: {
+        fontSize: 11,
+        fontWeight: '700',
+        letterSpacing: 0.5,
+        textTransform: 'uppercase',
+        color: '#1D4ED8',
+        marginBottom: 6,
+    },
+    cardPassRow: { marginBottom: 8 },
+    cardPassList: {
+        backgroundColor: '#F9FAFB',
+        borderRadius: 10,
+        padding: 10,
+    },
+    cardPassActive: { borderWidth: 1, borderColor: '#93C5FD', backgroundColor: '#EFF6FF' },
+    cardPassHeader: { flexDirection: 'row', alignItems: 'center' },
+    cardPassTitle: {
+        fontSize: 14,
+        fontWeight: '700',
+        color: '#111827',
+        flex: 1,
+    },
+    memberThumb: {
+        width: 40,
+        height: 40,
+        borderRadius: 20,
+        backgroundColor: '#F3F4F6',
+        marginRight: 10,
+    },
+    memberThumbPlaceholder: {
+        backgroundColor: '#E5E7EB',
+        alignItems: 'center',
+        justifyContent: 'center',
+    },
+    memberThumbInitial: { fontSize: 16, fontWeight: '700', color: '#6B7280' },
+    cardPassMeta: { flexDirection: 'row', flexWrap: 'wrap', gap: 10, marginTop: 4 },
+    cardPassText: { fontSize: 12, color: '#4B5563', fontWeight: '600' },
+    cardPassBlocked: { color: '#B91C1C' },
+    cardPassOk: { color: '#15803D' },
+    cardPassToken: { fontSize: 12, color: '#374151', marginTop: 4, fontVariant: ['tabular-nums'] },
+    contextCard: {
+        backgroundColor: '#F9FAFB',
+        borderWidth: 1,
+        borderColor: '#E5E7EB',
+        borderRadius: 12,
+        padding: 12,
+        marginBottom: 14,
+    },
+    contextBlock: { marginBottom: 8 },
+    contextLabel: { fontSize: 13, fontWeight: '700', color: '#111827' },
+    contextDescription: { fontSize: 12, color: '#6B7280', marginTop: 2 },
+    contextLoadingRow: { flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: 6 },
+    contextError: { fontSize: 12, color: '#B91C1C', marginTop: 6 },
+    contextOptionsRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 8 },
+    contextOption: {
+        borderWidth: 1,
+        borderColor: '#D1D5DB',
+        backgroundColor: '#FFF',
+        borderRadius: 999,
+        paddingVertical: 8,
+        paddingHorizontal: 14,
+    },
+    contextOptionActive: { backgroundColor: '#111827', borderColor: '#111827' },
+    contextOptionText: { fontSize: 13, fontWeight: '600', color: '#374151' },
+    contextOptionTextActive: { color: '#FFF' },
+    printSlip: {
+        marginTop: 12,
+        paddingTop: 10,
+        borderTopWidth: 1,
+        borderTopColor: '#E5E7EB',
+        gap: 4,
+    },
+    printTitle: { fontSize: 12, fontWeight: '700', color: '#374151', marginBottom: 4 },
+    printRow: { flexDirection: 'row', justifyContent: 'space-between', gap: 12 },
+    printLabel: { fontSize: 12, color: '#6B7280' },
+    printValue: { fontSize: 12, fontWeight: '600', color: '#111827', flexShrink: 1, textAlign: 'right' },
+    reprintBtn: {
+        marginTop: 12,
+        borderWidth: 1.5,
+        borderColor: '#111827',
+        borderRadius: 10,
+        paddingVertical: 12,
+        alignItems: 'center',
+        backgroundColor: '#FFF',
+    },
+    reprintBtnDisabled: { borderColor: '#D1D5DB', backgroundColor: '#F3F4F6' },
+    reprintBtnText: { color: '#111827', fontSize: 15, fontWeight: '700' },
+    reprintBtnTextDisabled: { color: '#9CA3AF' },
 });

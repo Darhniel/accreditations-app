@@ -3,36 +3,68 @@ import { Platform } from 'react-native';
 import {
     ActivityLog,
     GuestSummary,
+    OrganizerPassCard,
     PendingAction,
     PendingActionType,
     StaffSummary,
 } from '@/types';
 import { getCurrentUserId } from './current-user';
 import { formatServerTime, getServerDate, isServerToday } from './serverTime';
+import {
+    getActiveOrganizerProfile,
+    ORGANIZER_PROFILES,
+    requireOrganizerProfile,
+    type OrganizerProfile,
+    type OrganizerProfileKey,
+} from './organizerProfiles';
+import {
+    recipeVersionLabel,
+    type RecipeContextValue,
+} from './organizerRecipes';
+import type { GuestLookupField } from './organizerCommon';
 
-const DB_NAME = 'guest_accreditation.db';
-let dbInstance: SQLite.SQLiteDatabase | null = null;
-let initPromise: Promise<SQLite.SQLiteDatabase> | null = null;
+const dbInstances = new Map<OrganizerProfileKey, SQLite.SQLiteDatabase>();
+const initPromises = new Map<
+    OrganizerProfileKey,
+    Promise<SQLite.SQLiteDatabase>
+>();
 
 // ==========================================
 // DATABASE INITIALIZATION
 // ==========================================
 
-export const initDatabase = async (): Promise<SQLite.SQLiteDatabase> => {
-    if (dbInstance) return dbInstance;
+/**
+ * Opens (once) the database belonging to a profile. Each organizer keeps its
+ * own SQLite file so a switch can never mix rosters or queued scans.
+ */
+const openProfileDatabase = (
+    key: OrganizerProfileKey
+): Promise<SQLite.SQLiteDatabase> => {
+    const existing = dbInstances.get(key);
+    if (existing) return Promise.resolve(existing);
 
     // Share ONE pending initialization across all concurrent callers.
     // Opening the same DB twice at once (which the event screen does when
     // its init effect and first focus collide) crashes the Android native
     // module with a NullPointerException inside prepareAsync.
-    if (!initPromise) {
-        initPromise = openAndMigrate().catch((error) => {
-            initPromise = null; // allow a fresh attempt on the next call
-            throw error;
-        });
+    let pending = initPromises.get(key);
+    if (!pending) {
+        pending = openAndMigrate(requireOrganizerProfile(key))
+            .then((db) => {
+                dbInstances.set(key, db);
+                return db;
+            })
+            .catch((error) => {
+                initPromises.delete(key); // allow a fresh attempt on the next call
+                throw error;
+            });
+        initPromises.set(key, pending);
     }
-    return initPromise;
+    return pending;
 };
+
+export const initDatabase = async (): Promise<SQLite.SQLiteDatabase> =>
+    openProfileDatabase(getActiveOrganizerProfile().key);
 
 const tableExists = async (
     db: SQLite.SQLiteDatabase,
@@ -116,8 +148,126 @@ const migrateToV4 = async (
     }
 };
 
-const openAndMigrate = async (): Promise<SQLite.SQLiteDatabase> => {
-    const db = await SQLite.openDatabaseAsync(DB_NAME);
+/**
+ * v5: a queued action belongs to the organizer it was captured for, so a
+ * replay can refuse to send it somewhere else, and it records the recipe
+ * version it was captured under.
+ */
+const migratePendingActionsToV5 = async (
+    db: SQLite.SQLiteDatabase,
+    profile: OrganizerProfile
+): Promise<void> => {
+    const columns = await db.getAllAsync<{ name: string }>(
+        'PRAGMA table_info(pending_actions);'
+    );
+    const has = (name: string) => columns.some((column) => column.name === name);
+
+    if (!has('organizer_id')) {
+        await db.execAsync(
+            'ALTER TABLE pending_actions ADD COLUMN organizer_id TEXT;'
+        );
+    }
+    if (!has('recipe_version')) {
+        await db.execAsync(
+            'ALTER TABLE pending_actions ADD COLUMN recipe_version TEXT;'
+        );
+    }
+
+    // Each organizer has its own database file, so every pre-v5 row belongs to
+    // the organizer that owns this file.
+    await db.runAsync(
+        `UPDATE pending_actions
+         SET organizer_id = ?, recipe_version = ?
+         WHERE organizer_id IS NULL`,
+        profile.key,
+        recipeVersionLabel(profile.recipe)
+    );
+};
+
+/**
+ * v6: organizer-specific guest context and card metadata. A non-legacy
+ * organizer can expose selectable context (for example an accreditation
+ * point), per-card QR tokens, and day/package state; queued actions also
+ * record the lookup field and selected context they were captured with.
+ */
+const migratePendingActionsToV6 = async (
+    db: SQLite.SQLiteDatabase
+): Promise<void> => {
+    const pendingColumns = await db.getAllAsync<{ name: string }>(
+        'PRAGMA table_info(pending_actions);'
+    );
+    const hasPending = (name: string) =>
+        pendingColumns.some((column) => column.name === name);
+    if (!hasPending('lookup_field')) {
+        await db.execAsync(
+            'ALTER TABLE pending_actions ADD COLUMN lookup_field TEXT;'
+        );
+    }
+    if (!hasPending('context_json')) {
+        await db.execAsync(
+            'ALTER TABLE pending_actions ADD COLUMN context_json TEXT;'
+        );
+    }
+
+    const guestColumns = await db.getAllAsync<{ name: string }>(
+        'PRAGMA table_info(local_guests);'
+    );
+    const hasGuest = (name: string) =>
+        guestColumns.some((column) => column.name === name);
+    const guestAdditions: [string, string][] = [
+        ['cards_json', 'TEXT'],
+        ['active_card_json', 'TEXT'],
+        ['used_days', 'INTEGER'],
+        ['remaining_days', 'INTEGER'],
+        ['can_accredit', 'INTEGER'],
+        ['package_type', 'TEXT'],
+        ['booking_status', 'TEXT'],
+        ['photo_url', 'TEXT'],
+    ];
+    for (const [column, type] of guestAdditions) {
+        if (!hasGuest(column)) {
+            await db.execAsync(
+                `ALTER TABLE local_guests ADD COLUMN ${column} ${type};`
+            );
+        }
+    }
+
+    await db.execAsync(`
+        CREATE TABLE IF NOT EXISTS context_options (
+          key TEXT PRIMARY KEY,
+          options_json TEXT NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS context_selection (
+          key TEXT PRIMARY KEY,
+          value_json TEXT NOT NULL,
+          label TEXT,
+          updated_at INTEGER NOT NULL
+        );
+    `);
+};
+
+/**
+ * v7: a check-in queued offline prints its slip at once, so it records that
+ * the slip is done. Older rows keep 0 and still print when sync replays them.
+ */
+const migratePendingActionsToV7 = async (
+    db: SQLite.SQLiteDatabase
+): Promise<void> => {
+    const columns = await db.getAllAsync<{ name: string }>(
+        'PRAGMA table_info(pending_actions);'
+    );
+    if (!columns.some((column) => column.name === 'slip_printed')) {
+        await db.execAsync(
+            'ALTER TABLE pending_actions ADD COLUMN slip_printed INTEGER DEFAULT 0;'
+        );
+    }
+};
+
+const openAndMigrate = async (
+    profile: OrganizerProfile
+): Promise<SQLite.SQLiteDatabase> => {
+    const db = await SQLite.openDatabaseAsync(profile.databaseName);
 
     const schema = await db.getFirstAsync<{ user_version: number }>(
         'PRAGMA user_version;'
@@ -130,7 +280,6 @@ const openAndMigrate = async (): Promise<SQLite.SQLiteDatabase> => {
 
     await db.execAsync(`
     PRAGMA journal_mode = WAL;
-    PRAGMA user_version = 4;
 
     CREATE TABLE IF NOT EXISTS local_guests (
       id INTEGER PRIMARY KEY,
@@ -150,7 +299,15 @@ const openAndMigrate = async (): Promise<SQLite.SQLiteDatabase> => {
       has_gift INTEGER DEFAULT 0,
       gift_date TEXT,
       gift_time TEXT,
-      last_synced INTEGER
+      last_synced INTEGER,
+      cards_json TEXT,
+      active_card_json TEXT,
+      used_days INTEGER,
+      remaining_days INTEGER,
+      can_accredit INTEGER,
+      package_type TEXT,
+      booking_status TEXT,
+      photo_url TEXT
     );
 
     CREATE TABLE IF NOT EXISTS local_staff (
@@ -179,7 +336,12 @@ const openAndMigrate = async (): Promise<SQLite.SQLiteDatabase> => {
       sync_status TEXT DEFAULT 'pending',
       attempts INTEGER DEFAULT 0,
       last_attempt_at INTEGER,
-      server_message TEXT
+      server_message TEXT,
+      organizer_id TEXT,
+      recipe_version TEXT,
+      lookup_field TEXT,
+      context_json TEXT,
+      slip_printed INTEGER DEFAULT 0
     );
 
     CREATE INDEX IF NOT EXISTS idx_guests_ticket ON local_guests(unique_code);
@@ -192,7 +354,11 @@ const openAndMigrate = async (): Promise<SQLite.SQLiteDatabase> => {
     CREATE INDEX IF NOT EXISTS idx_actions_event ON pending_actions(event_id, sync_status);
   `);
 
-    dbInstance = db;
+    await migratePendingActionsToV5(db, profile);
+    await migratePendingActionsToV6(db);
+    await migratePendingActionsToV7(db);
+    await db.execAsync('PRAGMA user_version = 7;');
+
     return db;
 };
 
@@ -221,6 +387,15 @@ async function serializeDatabaseWrite<T>(write: () => Promise<T>): Promise<T> {
         release();
     }
 }
+
+/**
+ * Runs a profile switch after every queued SQLite write has finished and blocks
+ * new writes until it completes. Every write therefore sees the profile it was
+ * queued under, and the switch itself sees a quiet database.
+ */
+export const runProfileSwitch = <T>(
+    work: () => Promise<T>
+): Promise<T> => serializeDatabaseWrite(work);
 
 async function withDatabaseTransaction<T>(
     work: (transaction: TransactionDatabase) => Promise<T>
@@ -266,6 +441,14 @@ interface GuestRow {
     gift_date: string | null;
     gift_time: string | null;
     last_synced: number | null;
+    cards_json: string | null;
+    active_card_json: string | null;
+    used_days: number | null;
+    remaining_days: number | null;
+    can_accredit: number | null;
+    package_type: string | null;
+    booking_status: string | null;
+    photo_url: string | null;
 }
 
 interface StaffRow {
@@ -279,10 +462,58 @@ interface StaffRow {
     last_synced: number | null;
 }
 
+const parseJsonCards = (value: string | null): OrganizerPassCard[] | undefined => {
+    if (!value) return undefined;
+    try {
+        const parsed: unknown = JSON.parse(value);
+        return Array.isArray(parsed) ? (parsed as OrganizerPassCard[]) : undefined;
+    } catch {
+        return undefined;
+    }
+};
+
+const parseJsonCard = (value: string | null): OrganizerPassCard | null => {
+    if (!value) return null;
+    try {
+        const parsed: unknown = JSON.parse(value);
+        return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+            ? (parsed as OrganizerPassCard)
+            : null;
+    } catch {
+        return null;
+    }
+};
+
+const cardsForRow = (row: GuestRow): OrganizerPassCard[] => {
+    const cards = parseJsonCards(row.cards_json) ?? [];
+    const active = parseJsonCard(row.active_card_json);
+    return active && !cards.some((card) => card.token === active.token)
+        ? [...cards, active]
+        : cards;
+};
+
+const findCardByToken = (
+    cards: OrganizerPassCard[],
+    token: string
+): OrganizerPassCard | null => {
+    const needle = token.trim().toLowerCase();
+    return (
+        cards.find((card) => card.token.trim().toLowerCase() === needle) ??
+        null
+    );
+};
+
 const guestRowToSummary = (row: GuestRow): GuestSummary => {
+    // Daily organizers expire state at the server's day boundary. Lifetime
+    // organizers accredit a guest once, so an older date still counts.
+    const lifetime =
+        getActiveOrganizerProfile().accreditationScope === 'lifetime';
     const checkedIn =
-        Boolean(row.is_checked_in) && isServerToday(row.accredited_date);
-    const giftCollected = Boolean(row.has_gift) && isServerToday(row.gift_date);
+        Boolean(row.is_checked_in) &&
+        (lifetime || isServerToday(row.accredited_date));
+    const giftCollected =
+        Boolean(row.has_gift) &&
+        (lifetime || isServerToday(row.gift_date));
 
     return {
         id: row.id,
@@ -304,6 +535,17 @@ const guestRowToSummary = (row: GuestRow): GuestSummary => {
         gift_today: giftCollected
             ? { date: row.gift_date as string, time: row.gift_time ?? '' }
             : null,
+        cards: parseJsonCards(row.cards_json),
+        active_card: parseJsonCard(row.active_card_json),
+        used_days: row.used_days ?? undefined,
+        remaining_days: row.remaining_days ?? undefined,
+        can_accredit:
+            row.can_accredit === null || row.can_accredit === undefined
+                ? undefined
+                : Boolean(row.can_accredit),
+        package_type: row.package_type ?? undefined,
+        booking_status: row.booking_status ?? undefined,
+        photo_url: row.photo_url ?? undefined,
     };
 };
 
@@ -333,6 +575,14 @@ interface CacheableGuest {
     accredited_today?: { date: string; time: string } | null;
     has_received_gift_today?: boolean;
     gift_today?: { date: string; time: string } | null;
+    cards?: OrganizerPassCard[];
+    active_card?: OrganizerPassCard | null;
+    used_days?: number;
+    remaining_days?: number;
+    can_accredit?: boolean;
+    package_type?: string;
+    booking_status?: string;
+    photo_url?: string;
 }
 
 interface CacheableStaff {
@@ -421,8 +671,10 @@ export const cacheGuestList = async (
              (id, names, ticket_number, unique_code, email, phone, age_band, sex,
               location, category_name, category_color, is_checked_in,
               accredited_date, accredited_time, has_gift, gift_date, gift_time,
-              last_synced)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+              last_synced, cards_json, active_card_json, used_days,
+              remaining_days, can_accredit, package_type, booking_status,
+              photo_url)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         );
 
         try {
@@ -458,6 +710,18 @@ export const cacheGuestList = async (
                     giftCollected ? row.gift_today?.date ?? today : null,
                     giftCollected ? row.gift_today?.time ?? null : null,
                     now,
+                    Array.isArray(row.cards) ? JSON.stringify(row.cards) : null,
+                    row.active_card ? JSON.stringify(row.active_card) : null,
+                    row.used_days ?? null,
+                    row.remaining_days ?? null,
+                    row.can_accredit === undefined
+                        ? null
+                        : row.can_accredit
+                          ? 1
+                          : 0,
+                    row.package_type ?? null,
+                    row.booking_status ?? null,
+                    row.photo_url ?? null,
                 ]);
             }
         } finally {
@@ -556,19 +820,41 @@ export const cacheGuest = async (guest: CacheableGuest): Promise<void> => {
         );
         const pendingTypes = new Set(pending.map((item) => item.action_type));
         const isCheckedIn =
-            checkedIn || pendingTypes.has('guest_checkin') ||
-            Boolean(existing && guestRowToSummary(existing).is_checked_in_today);
+            checkedIn || pendingTypes.has('guest_checkin');
         const hasGift =
             giftCollected || pendingTypes.has('guest_gift') ||
             Boolean(existing && guestRowToSummary(existing).has_received_gift_today);
+
+        const existingCards = parseJsonCards(existing?.cards_json ?? null);
+        const existingActiveCard = parseJsonCard(
+            existing?.active_card_json ?? null
+        );
+        const cards = guest.cards ?? existingCards;
+        const activeCard = guest.active_card ?? existingActiveCard;
+        const usedDays = guest.used_days ?? existing?.used_days ?? null;
+        const remainingDays =
+            guest.remaining_days ?? existing?.remaining_days ?? null;
+        const canAccredit =
+            guest.can_accredit === undefined
+                ? (existing?.can_accredit ?? null)
+                : guest.can_accredit
+                  ? 1
+                  : 0;
+        const packageType =
+            guest.package_type ?? existing?.package_type ?? null;
+        const bookingStatus =
+            guest.booking_status ?? existing?.booking_status ?? null;
+        const photoUrl = guest.photo_url ?? existing?.photo_url ?? null;
 
         await transaction.runAsync(
             `INSERT OR REPLACE INTO local_guests
              (id, names, ticket_number, unique_code, email, phone, age_band, sex,
               location, category_name, category_color, is_checked_in,
               accredited_date, accredited_time, has_gift, gift_date, gift_time,
-              last_synced)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+              last_synced, cards_json, active_card_json, used_days,
+              remaining_days, can_accredit, package_type, booking_status,
+              photo_url)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
             [
                 guest.id,
                 String(guest.names || guest.name || 'Unknown Guest'),
@@ -596,6 +882,14 @@ export const cacheGuest = async (guest: CacheableGuest): Promise<void> => {
                     : null,
                 hasGift ? guest.gift_today?.time ?? existing?.gift_time ?? null : null,
                 now,
+                cards ? JSON.stringify(cards) : null,
+                activeCard ? JSON.stringify(activeCard) : null,
+                usedDays,
+                remainingDays,
+                canAccredit,
+                packageType,
+                bookingStatus,
+                photoUrl,
             ]
         );
     });
@@ -648,8 +942,11 @@ export const searchLocalGuests = async (query: string): Promise<GuestSummary[]> 
         `SELECT * FROM local_guests
          WHERE names LIKE ? OR unique_code LIKE ?
             OR email LIKE ? OR phone LIKE ?
+            OR ticket_number LIKE ? OR cards_json LIKE ?
          ORDER BY names ASC
          LIMIT 20`,
+        like,
+        like,
         like,
         like,
         like,
@@ -678,15 +975,50 @@ export const findLocalGuestByTicket = async (
     ticketNumber: string
 ): Promise<GuestSummary | null> => {
     const db = await getDb();
-    const guest = await db.getFirstAsync<GuestRow>(
+    const normalized = ticketNumber.trim();
+    if (!normalized) return null;
+    const needle = normalized.toLowerCase();
+    const likeNeedle = `%${normalized.replace(/[\\%_]/g, '\\$&')}%`;
+    const candidates = await db.getAllAsync<GuestRow>(
         `SELECT * FROM local_guests
          WHERE unique_code = ? COLLATE NOCASE
             OR ticket_number = ? COLLATE NOCASE
-         LIMIT 1`,
-        ticketNumber,
-        ticketNumber
+            OR cards_json LIKE ? ESCAPE '\\'
+            OR active_card_json LIKE ? ESCAPE '\\'
+         LIMIT 50`,
+        normalized,
+        normalized,
+        likeNeedle,
+        likeNeedle
     );
-    return guest ? guestRowToSummary(guest) : null;
+    if (candidates.length === 0) return null;
+
+    // A scanned code can be the guest's booking code or any of its per-card
+    // QR tokens. Prefer an exact token match so multi-card guests select the
+    // right card's day/type metadata offline.
+    for (const candidate of candidates) {
+        const summary = guestRowToSummary(candidate);
+        const cards = [
+            ...(summary.cards ?? []),
+            ...(summary.active_card ? [summary.active_card] : []),
+        ];
+        const matched = cards.find(
+            (card) => card.token.trim().toLowerCase() === needle
+        );
+        if (matched) {
+            return { ...summary, active_card: matched };
+        }
+    }
+    for (const candidate of candidates) {
+        const summary = guestRowToSummary(candidate);
+        if (
+            summary.unique_code?.trim().toLowerCase() === needle ||
+            summary.ticket_number.trim().toLowerCase() === needle
+        ) {
+            return summary;
+        }
+    }
+    return null;
 };
 
 export const findLocalStaffByCode = async (
@@ -702,13 +1034,22 @@ export const findLocalStaffByCode = async (
 
 export const getLocalActivityLog = async (): Promise<ActivityLog[]> => {
     const db = await getDb();
-    const rows = await db.getAllAsync<GuestRow>(
-        `SELECT * FROM local_guests
-         WHERE is_checked_in = 1 AND accredited_date = ?
-         ORDER BY accredited_time DESC
-         LIMIT 200`,
-        getServerDate()
-    );
+    const lifetime =
+        getActiveOrganizerProfile().accreditationScope === 'lifetime';
+    const rows = lifetime
+        ? await db.getAllAsync<GuestRow>(
+            `SELECT * FROM local_guests
+             WHERE is_checked_in = 1
+             ORDER BY accredited_date DESC, accredited_time DESC
+             LIMIT 200`
+        )
+        : await db.getAllAsync<GuestRow>(
+            `SELECT * FROM local_guests
+             WHERE is_checked_in = 1 AND accredited_date = ?
+             ORDER BY accredited_time DESC
+             LIMIT 200`,
+            getServerDate()
+        );
     return rows.map((row) => ({
         id: row.id,
         guest_name: row.names,
@@ -727,6 +1068,91 @@ export const getRosterLastSynced = async (): Promise<number | null> => {
         'SELECT MAX(last_synced) AS last_synced FROM local_guests'
     );
     return result?.last_synced || null;
+};
+
+// ==========================================
+// SELECTABLE CONTEXT (e.g. accreditation point)
+// ==========================================
+
+export const cacheContextOptions = async (
+    key: string,
+    options: RecipeContextValue[]
+): Promise<void> => {
+    await withDatabaseTransaction(async (transaction) => {
+        await transaction.runAsync(
+            `INSERT OR REPLACE INTO context_options
+             (key, options_json, updated_at)
+             VALUES (?, ?, ?)`,
+            key,
+            JSON.stringify(options),
+            Date.now()
+        );
+    });
+};
+
+export const getCachedContextOptions = async (
+    key: string
+): Promise<RecipeContextValue[]> => {
+    const db = await getDb();
+    const row = await db.getFirstAsync<{ options_json: string }>(
+        'SELECT options_json FROM context_options WHERE key = ? LIMIT 1',
+        key
+    );
+    if (!row) return [];
+    try {
+        const parsed: unknown = JSON.parse(row.options_json);
+        if (!Array.isArray(parsed)) return [];
+        return parsed.filter(
+            (item): item is RecipeContextValue =>
+                Boolean(item) &&
+                typeof item === 'object' &&
+                (typeof (item as RecipeContextValue).value === 'string' ||
+                    typeof (item as RecipeContextValue).value === 'number') &&
+                typeof (item as RecipeContextValue).label === 'string'
+        );
+    } catch {
+        return [];
+    }
+};
+
+export const setSelectedContext = async (
+    key: string,
+    option: RecipeContextValue
+): Promise<void> => {
+    await withDatabaseTransaction(async (transaction) => {
+        await transaction.runAsync(
+            `INSERT OR REPLACE INTO context_selection
+             (key, value_json, label, updated_at)
+             VALUES (?, ?, ?, ?)`,
+            key,
+            JSON.stringify(option.value),
+            option.label,
+            Date.now()
+        );
+    });
+};
+
+export const getSelectedContext = async (
+    key: string
+): Promise<RecipeContextValue | null> => {
+    const db = await getDb();
+    const row = await db.getFirstAsync<{
+        value_json: string;
+        label: string | null;
+    }>(
+        'SELECT value_json, label FROM context_selection WHERE key = ? LIMIT 1',
+        key
+    );
+    if (!row) return null;
+    try {
+        const value: unknown = JSON.parse(row.value_json);
+        if (typeof value !== 'string' && typeof value !== 'number') {
+            return null;
+        }
+        return { value, label: row.label ?? String(value) };
+    } catch {
+        return null;
+    }
 };
 
 // ==========================================
@@ -793,27 +1219,57 @@ const findCachedGuestForAction = async (
     allowNameMatch: boolean
 ): Promise<GuestRow> => {
     const normalized = identifier.trim();
-    const matches = await transaction.getAllAsync<GuestRow>(
+    const needle = normalized.toLowerCase();
+    const escaped = normalized.replace(/[\\%_]/g, '\\$&');
+    const like = `%${escaped}%`;
+    const candidates = await transaction.getAllAsync<GuestRow>(
         `SELECT * FROM local_guests
          WHERE unique_code = ? COLLATE NOCASE
-            OR (? = 1 AND names = ? COLLATE NOCASE)
-         LIMIT 2`,
+            OR ticket_number = ? COLLATE NOCASE
+            OR cards_json LIKE ? ESCAPE '\\'
+            OR active_card_json LIKE ? ESCAPE '\\'
+         LIMIT 50`,
         normalized,
-        allowNameMatch ? 1 : 0,
-        normalized
+        normalized,
+        like,
+        like
     );
 
-    if (matches.length === 0) {
-        throw new Error(
-            "Guest not found in this device's cached roster. Connect to the internet and refresh the event before scanning offline."
-        );
-    }
-    if (matches.length > 1) {
+    const exact = candidates.filter(
+        (candidate) =>
+            candidate.unique_code.trim().toLowerCase() === needle ||
+            candidate.ticket_number.trim().toLowerCase() === needle
+    );
+    if (exact.length === 1) return exact[0];
+    if (exact.length > 1) {
         throw new Error(
             'More than one cached guest matches this value. Scan the guest QR code or use the exact unique code.'
         );
     }
-    return matches[0];
+
+    const byCard = candidates.find((candidate) =>
+        Boolean(findCardByToken(cardsForRow(candidate), needle))
+    );
+    if (byCard) return byCard;
+
+    if (allowNameMatch) {
+        const nameMatches = await transaction.getAllAsync<GuestRow>(
+            `SELECT * FROM local_guests
+             WHERE names = ? COLLATE NOCASE
+             LIMIT 2`,
+            normalized
+        );
+        if (nameMatches.length === 1) return nameMatches[0];
+        if (nameMatches.length > 1) {
+            throw new Error(
+                'More than one cached guest matches this value. Scan the guest QR code or use the exact unique code.'
+            );
+        }
+    }
+
+    throw new Error(
+        "Guest not found in this device's cached roster. Connect to the internet and refresh the event before scanning offline."
+    );
 };
 
 const insertPendingAction = async (
@@ -826,14 +1282,22 @@ const insertPendingAction = async (
         eventId: number;
         locationId?: number | null;
         staffName?: string | null;
+        lookupField?: GuestLookupField | null;
+        context?: Record<string, unknown> | null;
+        slipPrinted?: boolean;
     }
 ): Promise<void> => {
     const userId = await getCurrentUserId();
+    const profile = getActiveOrganizerProfile();
+    const hasContext =
+        action.context && Object.keys(action.context).length > 0;
     await transaction.runAsync(
         `INSERT INTO pending_actions
          (action_type, identifier, guest_id, staff_id, event_id, location_id,
-          user_id, staff_name, timestamp, client_uuid, sync_status, attempts)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0)`,
+          user_id, staff_name, timestamp, client_uuid, sync_status, attempts,
+          organizer_id, recipe_version, lookup_field, context_json,
+          slip_printed)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?, ?, ?)`,
         action.actionType,
         action.identifier,
         action.guestId ?? null,
@@ -843,14 +1307,29 @@ const insertPendingAction = async (
         userId,
         action.staffName ?? null,
         Date.now(),
-        createClientUuid()
+        createClientUuid(),
+        profile.key,
+        recipeVersionLabel(profile.recipe),
+        action.lookupField ?? null,
+        hasContext ? JSON.stringify(action.context) : null,
+        action.slipPrinted ? 1 : 0
     );
 };
+
+export interface QueueCheckInOptions {
+    lookupField?: GuestLookupField;
+    context?: Record<string, unknown>;
+    /** Selected family member card token, when accrediting one member. */
+    cardToken?: string;
+    /** True when the app prints the slip now, so replay must not print it. */
+    slipPrinted?: boolean;
+}
 
 export const queueCachedCheckIn = async (
     identifier: string,
     eventId: number,
-    allowNameMatch = true
+    allowNameMatch = true,
+    options: QueueCheckInOptions = {}
 ): Promise<GuestSummary> => {
     const now = Date.now();
     return withDatabaseTransaction(async (transaction) => {
@@ -859,22 +1338,70 @@ export const queueCachedCheckIn = async (
             identifier,
             allowNameMatch
         );
-        if (guestRowToSummary(guest).is_checked_in_today) {
-            throw new Error('This guest is already checked in or has a pending offline check-in.');
+        const cardToken = options.cardToken?.trim() || null;
+        const guestSummary = guestRowToSummary(guest);
+        const card = cardToken
+            ? findCardByToken(cardsForRow(guest), cardToken)
+            : null;
+        const alreadyMessage =
+            'This guest is already checked in or has a pending offline check-in.';
+
+        if (cardToken) {
+            if (card?.is_accredited) throw new Error(alreadyMessage);
+            const pending = await transaction.getFirstAsync<{ id: number }>(
+                `SELECT id FROM pending_actions
+                 WHERE sync_status = 'pending' AND action_type = 'guest_checkin'
+                   AND identifier = ? COLLATE NOCASE LIMIT 1`,
+                cardToken
+            );
+            if (pending) throw new Error(alreadyMessage);
+        } else if (guestSummary.is_checked_in_today) {
+            throw new Error(alreadyMessage);
         }
 
+        const storedIdentifier =
+            cardToken ??
+            (options.lookupField === 'guest_id'
+                ? guest.unique_code
+                : identifier.trim());
         await insertPendingAction(transaction, {
             actionType: 'guest_checkin',
-            identifier: guest.unique_code,
+            identifier: storedIdentifier,
             guestId: guest.id,
             eventId,
+            lookupField: options.lookupField ?? 'unique_code',
+            context: options.context ?? null,
+            slipPrinted: options.slipPrinted,
         });
+
+        const cards = guestSummary.cards ?? [];
+        const nextCards = card
+            ? cards.map((item) =>
+                  item.token === card.token
+                      ? { ...item, is_accredited: true }
+                      : item
+              )
+            : cards;
+        const nextCard = card
+            ? { ...card, is_accredited: true }
+            : guestSummary.active_card ?? null;
+        const cardsJson = card
+            ? JSON.stringify(nextCards)
+            : guest.cards_json;
+        const activeCardJson =
+            card && nextCard
+                ? JSON.stringify(nextCard)
+                : guest.active_card_json;
+
         await transaction.runAsync(
             `UPDATE local_guests
-             SET is_checked_in = 1, accredited_date = ?, accredited_time = ?
+             SET is_checked_in = 1, accredited_date = ?, accredited_time = ?,
+                 cards_json = ?, active_card_json = ?
              WHERE id = ?`,
             getServerDate(now),
             formatServerTime(now),
+            cardsJson,
+            activeCardJson,
             guest.id
         );
 
@@ -883,6 +1410,8 @@ export const queueCachedCheckIn = async (
             is_checked_in: 1,
             accredited_date: getServerDate(now),
             accredited_time: formatServerTime(now),
+            cards_json: cardsJson,
+            active_card_json: activeCardJson,
         });
     });
 };
@@ -1171,9 +1700,17 @@ export const retryConflicts = async (eventId?: number): Promise<void> => {
  * Used after an account is deleted so no roster data is left behind.
  */
 export const clearLocalData = async (): Promise<void> => {
-    await withDatabaseTransaction(async (transaction) => {
-        await transaction.runAsync('DELETE FROM pending_actions;');
-        await transaction.runAsync('DELETE FROM local_guests;');
-        await transaction.runAsync('DELETE FROM local_staff;');
+    const keys = Object.keys(ORGANIZER_PROFILES) as OrganizerProfileKey[];
+    await runProfileSwitch(async () => {
+        for (const key of keys) {
+            const db = await openProfileDatabase(key);
+            await db.execAsync(`
+                DELETE FROM pending_actions;
+                DELETE FROM local_guests;
+                DELETE FROM local_staff;
+                DELETE FROM context_options;
+                DELETE FROM context_selection;
+            `);
+        }
     });
 };

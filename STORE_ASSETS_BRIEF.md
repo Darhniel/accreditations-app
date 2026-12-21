@@ -4,7 +4,7 @@ Send this file to the graphic designer.
 
 **Project:** Accredit Interactive — App Store & Google Play asset production
 **Bundle / package:** `vip.accredit.app`
-**What the app does:** staff-only event accreditation. Staff scan guest QR codes to verify accreditation, record gift collection, and see live headcount across event nights.
+**What the app does:** staff-only event accreditation. Staff scan guest QR codes to verify accreditation and record gift collection.
 **Audience:** event staff and ambassadors, not consumers. Tone should feel fast, precise, professional, high-trust — an operations tool, not a consumer lifestyle app.
 **Brand:** primary emerald `#00BC8A`; ink `#111827`; background `#F3F4F6`; white surfaces; muted text `#6B7280`; success `#22C55E`; danger `#B91C1C`. Clean sans-serif, heavy weights for headlines.
 **Current icon:** white interlocking geometric mark on solid emerald. Keep the mark; refine spacing/optics only unless asked.
@@ -65,7 +65,7 @@ Use this order; the first three carry almost all the weight.
 | 3 | **Guest verification result** (green success state) | "Instant guest verification" |
 | 4 | **Event detail / Today's check-ins** | "See every check-in as it happens" |
 | 5 | **Gift collection state** | "Track gifts collected" |
-| 6 | **Headcount gate tools** | "Live headcount, every night" |
+| 6 | **Settings / account** | "Manage your account" |
 
 Rules for this set:
 
@@ -85,14 +85,14 @@ store-assets/
       03-verification-1179x2556.png
       04-checkins-1179x2556.png
       05-gifts-1179x2556.png
-      06-headcount-1179x2556.png
+      06-settings-1179x2556.png
     app-icon-1024.png
   google-play/
     app-icon-512.png
     feature-graphic-1024x500.png
     phone/
       01-events-1080x1920.png
-      ... 06-headcount-1080x1920.png
+      ... 06-settings-1080x1920.png
     alt-text.txt
   source/
     accredit-store-assets.fig   (or .psd/.ai)
@@ -101,7 +101,7 @@ store-assets/
 
 - Exact pixel dimensions — no scaling at upload.
 - sRGB, 8-bit, flattened. Google icon must be **32-bit RGBA**.
-- `alt-text.txt`: one line per Play asset, **140 characters max**, describing the screen. Example: "Event dashboard listing assigned events with a live headcount shortcut."
+- `alt-text.txt`: one line per Play asset, **140 characters max**, describing the screen. Example: "Event dashboard listing assigned events with dates and venue."
 - Include the editable source file and the contact sheet so I can review everything in one pass.
 
 ## Priority order

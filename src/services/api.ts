@@ -6,24 +6,10 @@ import {
     getOrganizerActivityLog,
     searchOrganizerGuests,
 } from './organizerApi';
+import { ensureOrganizerProfileForEvent } from './organizerProfileSwitch';
+import { API_BASE_URL, assertApiConfigured } from './apiConfig';
 
-// Production builds must provide `EXPO_PUBLIC_API_URL` (set per profile in
-// eas.json / the Expo dashboard). The LAN fallback is development-only so a
-// misconfigured store build can never ship pointing at a developer machine.
-const configuredApiUrl = process.env.EXPO_PUBLIC_API_URL?.trim();
-const DEV_API_FALLBACK = 'http://192.168.100.6:8000/api';
-
-export const API_BASE_URL = (
-    configuredApiUrl || (__DEV__ ? DEV_API_FALLBACK : '')
-).replace(/\/+$/, '');
-
-const assertApiConfigured = () => {
-    if (!API_BASE_URL) {
-        throw new Error(
-            'The app API is not configured. Set EXPO_PUBLIC_API_URL for this build.'
-        );
-    }
-};
+export { API_BASE_URL };
 /**
  * Single-flight token refresh: when several requests expire at once they all
  * await one refresh call instead of racing to mint new tokens.
@@ -148,19 +134,22 @@ const forceLogout = async () => {
     triggerForceLogout();
 };
 
-export const searchGuests = async (_eventId: number, query: string): Promise<GuestSummary[]> => {
+export const searchGuests = async (eventId: number, query: string): Promise<GuestSummary[]> => {
+    await ensureOrganizerProfileForEvent(eventId);
     return searchOrganizerGuests(query);
 };
 
 export const checkInGuest = async (
-    _eventId: number,
+    eventId: number,
     identifier: string,
     _locationId: number | null,
     identifierField: 'unique_code' | 'q' = 'q'
 ) => {
+    await ensureOrganizerProfileForEvent(eventId);
     return accreditOrganizerGuest(identifier, identifierField);
 };
 
-export const getActivityLog = async (_eventId: number): Promise<ActivityLog[]> => {
+export const getActivityLog = async (eventId: number): Promise<ActivityLog[]> => {
+    await ensureOrganizerProfileForEvent(eventId);
     return getOrganizerActivityLog();
 };

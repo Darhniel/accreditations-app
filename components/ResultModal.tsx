@@ -7,9 +7,11 @@ interface ResultModalProps {
   message: string;
   guest: GuestSummary | null;
   onClose: () => void;
+  /** Once-only organizers say "Accredited" instead of "Checked in". */
+  lifetime?: boolean;
 }
 
-export default function ResultModal({ success, message, guest, onClose }: ResultModalProps) {
+export default function ResultModal({ success, message, guest, onClose, lifetime = false }: ResultModalProps) {
   const isSuccess = success === 'true';
   const isQueued = success === 'queued';
 
@@ -80,7 +82,8 @@ export default function ResultModal({ success, message, guest, onClose }: Result
             ) : null}
             {guest.is_checked_in_today ? (
               <Text style={styles.detailLine}>
-                Checked in {guest.accredited_today?.time ?? 'today'}
+                {lifetime ? 'Accredited' : 'Checked in'}{' '}
+                {guest.accredited_today?.time ?? 'today'}
               </Text>
             ) : null}
             {guest.has_received_gift_today ? (

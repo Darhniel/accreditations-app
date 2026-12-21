@@ -2,7 +2,7 @@
   "expo": {
     "name": "Accredit Interactive",
     "slug": "accreditations",
-    "description": "Guest accreditation, gift collection, and event headcount for Accredit staff.",
+    "description": "Guest accreditation and gift collection for Accredit staff.",
     "version": "1.0.0",
     "orientation": "portrait",
     "icon": "./assets/images/icon.png",
@@ -86,7 +86,7 @@
       [
         "expo-camera",
         {
-          "cameraPermission": "Allow Accredit Interactive to scan QR codes for accreditation and headcount.",
+          "cameraPermission": "Allow Accredit Interactive to scan QR codes for accreditation and gift collection.",
           "microphonePermission": false,
           "recordAudioAndroid": false
         }

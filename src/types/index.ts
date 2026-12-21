@@ -14,6 +14,13 @@ export interface Location {
   order: number;
 }
 
+export interface EventOrganizerSummary {
+  id: number;
+  slug: string;
+  name: string;
+  api_base_url: string;
+}
+
 export interface Event {
   id: number;
   name: string;
@@ -21,6 +28,9 @@ export interface Event {
   end_date: string;
   location_text: string;
   locations: Location[];
+  /** Organizer whose API serves this event; null only for legacy rows. */
+  organizer_id?: number | null;
+  organizer?: EventOrganizerSummary | null;
 }
 
 export interface OrganizerTime {
@@ -28,6 +38,18 @@ export interface OrganizerTime {
   time: string;
   tickets_printed?: boolean;
   printed_at?: string | null;
+}
+
+export interface OrganizerPassCard {
+  token: string;
+  name?: string;
+  member_type?: string;
+  is_accredited?: boolean;
+  accredited_at?: string | null;
+  used_days?: number;
+  remaining_days?: number;
+  can_accredit?: boolean;
+  photo_url?: string;
 }
 
 export interface GuestSummary {
@@ -48,6 +70,16 @@ export interface GuestSummary {
   has_received_gift_today?: boolean;
   accredited_today?: OrganizerTime | null;
   gift_today?: OrganizerTime | null;
+  /** Per-card / per-person passes returned by multi-card organizers. */
+  cards?: OrganizerPassCard[];
+  /** The card matched by a scanned QR token, when one was resolved. */
+  active_card?: OrganizerPassCard | null;
+  used_days?: number;
+  remaining_days?: number;
+  can_accredit?: boolean;
+  package_type?: string;
+  booking_status?: string;
+  photo_url?: string;
 }
 
 export interface StaffSummary {
@@ -79,6 +111,16 @@ export interface PendingAction {
   attempts: number;
   last_attempt_at: number | null;
   server_message: string | null;
+  /** Organizer the action was captured for; null on pre-v5 rows. */
+  organizer_id: string | null;
+  /** Recipe version the action was captured under. */
+  recipe_version: string | null;
+  /** Identifier field used when the action was captured (v6). */
+  lookup_field?: 'q' | 'unique_code' | 'guest_id' | 'name' | 'email' | 'phone' | null;
+  /** Selected organizer context (for example accreditation point) (v6). */
+  context_json?: string | null;
+  /** 1 when the slip printed at queue time, so replay must not print it (v7). */
+  slip_printed?: number | null;
 }
 
 export interface ActivityLog {
@@ -90,4 +132,8 @@ export interface ActivityLog {
   date: string;
   time: string;
   is_accredited: boolean;
+  /** Booking code from an organizer activity event, when present. */
+  booking_code?: string;
+  /** Card QR token used by an organizer activity event, when present. */
+  card_used?: string;
 }
