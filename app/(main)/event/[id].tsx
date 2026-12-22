@@ -456,6 +456,7 @@ export default function CheckInScreen() {
                 if (error instanceof OrganizerApiError && error.status === 0) {
                     setIsOnline(false);
                 }
+                console.warn('Guest roster refresh failed:', error);
                 const fallback = await hydrateFromCache();
                 if (!mountedRef.current) return;
 
@@ -463,14 +464,6 @@ export default function CheckInScreen() {
                     setRosterStatus('cached');
                 } else {
                     setRosterStatus('error');
-                    if (force) {
-                        Alert.alert(
-                            'Could not load guest roster',
-                            error instanceof Error
-                                ? error.message
-                                : 'Please try again.'
-                        );
-                    }
                 }
             } finally {
                 fetchInFlightRef.current = false;
@@ -939,9 +932,11 @@ export default function CheckInScreen() {
                         <View
                             style={[
                                 styles.rosterBanner,
-                                rosterStatus === 'ready' || rosterStatus === 'cached'
+                                rosterStatus === 'ready' ||
+                                    rosterStatus === 'cached'
                                     ? styles.rosterReady
-                                    : rosterStatus === 'error' || rosterStatus === 'missing'
+                                    : rosterStatus === 'error' ||
+                                        rosterStatus === 'missing'
                                       ? styles.rosterUnavailable
                                       : styles.rosterLoading,
                             ]}

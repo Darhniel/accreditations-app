@@ -5,6 +5,7 @@ import java.nio.charset.Charset
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.TimeZone
 
 /**
  * Builds the ESC/POS byte stream for the check-in slip on the built-in 58 mm
@@ -69,7 +70,7 @@ object SlipRenderer {
       line(out, "$label: $value")
     }
 
-    line(out, dateTimeNow())
+    line(out, formatDateTime(text(payload, "date_time")))
 
     // Feed a few lines so the slip can be torn off cleanly.
     out.write(byteArrayOf(ESC, 0x64, 0x04))
@@ -81,8 +82,34 @@ object SlipRenderer {
     return if (value.isNotEmpty() && value != "null") value else ""
   }
 
-  private fun dateTimeNow(): String =
-      SimpleDateFormat("MMMM d, yyyy | hh:mm a", Locale.US).format(Date())
+  /**
+   * Formats the slip's date and time. Prefers the organizer's `date_time`
+   * (server time) when present; falls back to the device clock otherwise.
+   */
+  private fun formatDateTime(value: String): String {
+      val lagos = TimeZone.getTimeZone("Africa/Lagos")
+      if (value.isNotEmpty()) {
+          for (pattern in listOf("yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd HH:mm")) {
+              try {
+                  val parser = SimpleDateFormat(pattern, Locale.US)
+                  parser.timeZone = lagos
+                  val parsed = parser.parse(value)
+                  if (parsed != null) {
+                      val formatter = SimpleDateFormat("MMMM d, yyyy | hh:mm a", Locale.US)
+                      formatter.timeZone = lagos
+                      return formatter.format(parsed)
+                  }
+              } catch (_: Exception) {
+                  // Try the next pattern.
+              }
+          }
+          // If the value does not match a known pattern, print it as-is.
+          return value
+      }
+      val formatter = SimpleDateFormat("MMMM d, yyyy | hh:mm a", Locale.US)
+      formatter.timeZone = lagos
+      return formatter.format(Date())
+  }
 
   private fun line(out: ByteArrayOutputStream, value: String, bold: Boolean = false) {
     if (bold) out.write(byteArrayOf(ESC, 0x45, BOLD_ON))

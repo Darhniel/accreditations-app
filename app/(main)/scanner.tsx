@@ -15,6 +15,7 @@ import NetInfo from '@react-native-community/netinfo';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { resolveOrganizerProfileForEvent } from '@/services/organizerProfiles';
 import { extractOrganizerCode } from '@/services/organizerCommon';
+import { setPendingScanCode } from '@/services/scanHandoff';
 import {
     getTerminalHardwareStatus,
     subscribeToTerminalScans,
@@ -87,10 +88,13 @@ export default function ScannerScreen() {
                 Haptics.ImpactFeedbackStyle.Medium
             ).catch((error) => console.warn('Scan haptic failed:', error));
 
+            // A scanned URL can contain a `#` fragment. Keep the full value in
+            // memory and pass only a flag, so the fragment is not lost.
+            setPendingScanCode(scanned);
             router.push({
                 pathname: '/(main)/verify',
                 params: {
-                    code: scanned,
+                    scanned: '1',
                     eventId: eventId ?? '0',
                 },
             });

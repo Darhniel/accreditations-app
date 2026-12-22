@@ -36,6 +36,7 @@ import {
     classifyAccreditationFailure,
     chooseAccreditationEndpoint,
     dotGet,
+    dotNumber,
     dotString,
     formatRecipeTime,
     guestItemsFromResponse,
@@ -62,6 +63,25 @@ export interface RecipeContextValue {
     value: string | number;
     label: string;
 }
+
+/**
+ * Supplies the device name sent to organizers that save it with the
+ * accreditation (for example Hakuna's `device_name`). The app layer registers
+ * a platform-backed resolver; tests and other runtimes get an empty value.
+ */
+let deviceNameProvider: () => string = () => '';
+
+export function setDeviceNameProvider(provider: () => string): void {
+    deviceNameProvider = provider;
+}
+
+const currentDeviceName = (): string => {
+    try {
+        return (deviceNameProvider() ?? '').trim();
+    } catch {
+        return '';
+    }
+};
 
 const asObject = (value: unknown): JsonObject =>
     value && typeof value === 'object' && !Array.isArray(value)
@@ -180,6 +200,16 @@ const buildBody = (
     for (const [key, value] of Object.entries(endpoint.body ?? {})) {
         if (typeof value === 'string') {
             const interpolated = interpolateTemplate(value, vars);
+            // v2 optional tokens (such as a device name that is unavailable)
+            // are omitted rather than sent as an empty string.
+            if (
+                recipe.schema_version >= 2 &&
+                (interpolated === undefined ||
+                    interpolated === null ||
+                    interpolated === '')
+            ) {
+                continue;
+            }
             // v1 recipes send every substituted body token as a string
             // (For example `{guest_id: "9"}`). v2 keeps the raw JSON type so
             // numeric ids stay numeric where an API requires it.
@@ -328,8 +358,9 @@ export async function fetchOrganizerRoster(
 
 /**
  * Fetches each guest's detail record when a recipe asks for it during roster
- * sync (for example to download per-card QR tokens the list omits). A detail
- * failure for one guest keeps the rest of the roster usable.
+ * sync (for example to download per-card QR tokens the list omits). Roster
+ * sync fails if any detail record is incomplete so a partial card list is
+ * never presented as ready for offline scanning.
  */
 const enrichGuestWithDetails = async (
     recipe: OrganizerRecipe,
@@ -338,42 +369,57 @@ const enrichGuestWithDetails = async (
     signal?: AbortSignal
 ): Promise<void> => {
     const enrich = recipe.roster.enrich;
-    if (!enrich || !guest.unique_code) return;
+    if (!enrich) return;
+    if (!guest.unique_code) {
+        throw new Error(
+            'The organizer guest list contains a booking without an ID; its cards cannot be cached.'
+        );
+    }
     const vars = {
         ...baseVars,
         code: guest.unique_code,
         unique_code: guest.unique_code,
         guest_id: guest.id,
     };
-    try {
-        const response = await request<JsonObject>(
-            recipe,
-            interpolatePath(enrich.path, vars),
-            {},
-            { timeoutMs: ROSTER_TIMEOUT_MS, signal }
+    const response = await request<JsonObject>(
+        recipe,
+        interpolatePath(enrich.path, vars),
+        {},
+        { timeoutMs: ROSTER_TIMEOUT_MS, signal }
+    );
+    const detail = dotGet(
+        response,
+        enrich.response_path ??
+            recipe.responses.guest_path ??
+            'guest'
+    );
+    const cardsRaw = dotGet(
+        detail,
+        recipe.mapping?.guest?.cards ?? 'cards'
+    );
+    if (!Array.isArray(cardsRaw)) {
+        throw new Error(
+            `The organizer did not return card details for booking ${guest.unique_code}; the roster was not cached.`
         );
-        const detail = dotGet(
-            response,
-            enrich.response_path ??
-                recipe.responses.guest_path ??
-                'guest'
-        );
-        const cardsRaw = dotGet(
-            detail,
-            recipe.mapping?.guest?.cards ?? 'cards'
-        );
-        if (!Array.isArray(cardsRaw)) return;
-        guest.cards = cardsRaw
-            .map((item) => mapCardForRecipe(item, recipe))
-            .filter((card) => card !== null);
-    } catch (error) {
-        if (signal?.aborted) return;
-        if (error instanceof OrganizerApiError && error.isAbort) {
-            return;
-        }
-        // Keep the roster item without cards; scanning it still resolves
-        // through the roster search or lookup endpoint.
     }
+    const expectedCardCount = dotNumber(detail, 'number_of_cards');
+    if (
+        expectedCardCount !== undefined &&
+        cardsRaw.length !== expectedCardCount
+    ) {
+        throw new Error(
+            `The organizer returned ${cardsRaw.length} of ${expectedCardCount} cards for booking ${guest.unique_code}; the roster was not cached.`
+        );
+    }
+    const cards = cardsRaw
+        .map((item) => mapCardForRecipe(item, recipe))
+        .filter((card): card is OrganizerPassCard => card !== null);
+    if (cards.length !== cardsRaw.length) {
+        throw new Error(
+            `The organizer returned incomplete card details for booking ${guest.unique_code}; the roster was not cached.`
+        );
+    }
+    guest.cards = cards;
 };
 
 const enrichRosterWithDetails = async (
@@ -386,7 +432,14 @@ const enrichRosterWithDetails = async (
 
     const BATCH_SIZE = 5;
     for (let start = 0; start < guests.length; start += BATCH_SIZE) {
-        if (signal?.aborted) return;
+        if (signal?.aborted) {
+            throw new OrganizerApiError(
+                'Guest roster sync was cancelled.',
+                0,
+                null,
+                true
+            );
+        }
         const batch = guests.slice(start, start + BATCH_SIZE);
         await Promise.all(
             batch.map((guest) =>
@@ -772,6 +825,7 @@ export async function accreditGuestWithRecipe(
                   ? Number(value)
                   : value,
         name: String(value),
+        device_name: currentDeviceName(),
     };
     const body = buildBody(recipe, endpoint, vars);
     const path = appendQuery(

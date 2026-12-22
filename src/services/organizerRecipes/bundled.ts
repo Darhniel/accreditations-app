@@ -187,7 +187,7 @@ export const HAKUNA_RECIPE: OrganizerRecipe = {
         gifts: false,
         roster_search: true,
     },
-    accreditation: { scope: 'daily', unique: false },
+    accreditation: { scope: 'daily', unique: false, repeat_same_day: true },
     roster: {
         path: '/guests/',
         pagination: 'limit_offset',
@@ -272,6 +272,7 @@ export const HAKUNA_RECIPE: OrganizerRecipe = {
             body: {
                 unique_code: '{code}',
                 accreditation_point_id: '{accreditation_point_id}',
+                device_name: '{device_name}',
             },
         },
         manual: {
@@ -280,6 +281,7 @@ export const HAKUNA_RECIPE: OrganizerRecipe = {
             body: {
                 guest_id: '{guest_id}',
                 accreditation_point_id: '{accreditation_point_id}',
+                device_name: '{device_name}',
             },
         },
         manual_name: null,

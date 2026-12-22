@@ -222,7 +222,17 @@ export interface OrganizerRecipe {
     /** Values the operator selects on the device before accrediting. */
     context_options?: Record<string, RecipeContextOption>;
     capabilities: RecipeCapabilities;
-    accreditation: { scope: AccreditationScope; unique: boolean };
+    accreditation: {
+        scope: AccreditationScope;
+        unique: boolean;
+        /**
+         * v2 opt-in: the organizer allows repeated scans on the same calendar
+         * date, so a guest accredited today is not blocked from a second
+         * check-in (for example to reprint a slip). The server still enforces
+         * the per-booking day limit.
+         */
+        repeat_same_day?: boolean;
+    };
     roster: RecipeRoster;
     search: RecipeSearch;
     lookup?: RecipeLookup | null;

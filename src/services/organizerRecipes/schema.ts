@@ -330,6 +330,12 @@ export function validateOrganizerRecipe(value: unknown): RecipeValidationResult 
         if (typeof accreditation.unique !== 'boolean') {
             add('accreditation.unique', 'expected a boolean');
         }
+        if (
+            accreditation.repeat_same_day !== undefined &&
+            typeof accreditation.repeat_same_day !== 'boolean'
+        ) {
+            add('accreditation.repeat_same_day', 'expected a boolean');
+        }
     }
 
     const roster = value.roster;

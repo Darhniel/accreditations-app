@@ -1,7 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
     ActivityIndicator,
-    Image,
     ScrollView,
     StyleSheet,
     Text,
@@ -9,6 +8,7 @@ import {
     TouchableOpacity,
     View,
 } from 'react-native';
+import { Image as ExpoImage } from 'expo-image';
 import { StatusBar } from 'expo-status-bar';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import * as Haptics from 'expo-haptics';
@@ -50,11 +50,13 @@ import {
 import { resolveOrganizerProfileForEvent } from '@/services/organizerProfiles';
 import { ensureOrganizerProfileForEvent } from '@/services/organizerProfileSwitch';
 import { extractOrganizerCode } from '@/services/organizerCommon';
+import { takePendingScanCode } from '@/services/scanHandoff';
 import { printOrganizerSlip } from '@/services/terminalHardware';
 import {
     defaultGuestCardToken,
     findTodayAccreditationEvent,
     guestCardTokenForQuery,
+    isCardAccreditedToday,
     isCardUnavailable,
     markGuestCardAccredited,
     resolveGuestCard,
@@ -100,20 +102,27 @@ function alreadyAtMessage(event: ActivityLog): string {
 }
 
 export default function VerifyScreen() {
-    const { code, eventId: eventIdParam, kind, field } = useLocalSearchParams<{
+    const { code, eventId: eventIdParam, kind, field, scanned } = useLocalSearchParams<{
         code?: string;
         eventId?: string;
         kind?: string;
         field?: string;
+        scanned?: string;
     }>();
+    // A scanned QR payload may be a full URL with a `#` fragment. It is
+    // carried in memory (see scanHandoff) because router params drop it.
+    const [handoffCode] = useState<string | null>(() =>
+        scanned === '1' ? takePendingScanCode() : null
+    );
     const router = useRouter();
     const insets = useSafeAreaInsets();
     const parsedEventId = Number.parseInt(eventIdParam ?? '', 10);
     const eventId = Number.isFinite(parsedEventId) ? parsedEventId : 0;
     const isSearchQuery = field === 'q';
+    const rawCode = code ?? handoffCode ?? '';
     const scannedCode = isSearchQuery
-        ? (code ?? '').trim()
-        : extractOrganizerCode(code ?? '');
+        ? rawCode.trim()
+        : extractOrganizerCode(rawCode);
 
     const profileState = useMemo(() => {
         try {
@@ -135,6 +144,8 @@ export default function VerifyScreen() {
     }, [eventId]);
     const profile = profileState.profile;
     const isLifetime = profile?.accreditationScope === 'lifetime';
+    const repeatSameDay =
+        profile?.recipe.accreditation.repeat_same_day === true;
     const supportsStaff = profile?.supportsStaff ?? false;
     const supportsGifts = profile?.supportsGifts ?? false;
     const contextEntries = useMemo(
@@ -156,6 +167,7 @@ export default function VerifyScreen() {
     }, []);
 
     const [isOnline, setIsOnline] = useState(true);
+    const onlineRef = useRef(true);
     const [todayActivity, setTodayActivity] = useState<ActivityLog[]>([]);
     const [resolution, setResolution] = useState<Resolution>({ kind: 'loading' });
     const [selectedGuest, setSelectedGuest] = useState<GuestSummary | null>(null);
@@ -163,6 +175,7 @@ export default function VerifyScreen() {
     const [busy, setBusy] = useState<BusyAction>(null);
     const [outcome, setOutcome] = useState<ActionResult | null>(null);
     const [errorMessage, setErrorMessage] = useState<string | null>(null);
+    const [failedPhotoUrl, setFailedPhotoUrl] = useState<string | null>(null);
     const [printNotice, setPrintNotice] = useState<{
         state: 'printing' | 'printed' | 'failed';
         message: string;
@@ -207,9 +220,14 @@ export default function VerifyScreen() {
 
     useEffect(() => {
         const unsubscribe = NetInfo.addEventListener((state) => {
-            setIsOnline(
-                Boolean(state.isConnected && state.isInternetReachable !== false)
+            const online = Boolean(
+                state.isConnected && state.isInternetReachable !== false
             );
+            if (onlineRef.current !== online) {
+                onlineRef.current = online;
+                setFailedPhotoUrl(null);
+            }
+            setIsOnline(online);
         });
         return () => unsubscribe();
     }, []);
@@ -365,6 +383,7 @@ export default function VerifyScreen() {
         setResolution({ kind: 'loading' });
         setOutcome(null);
         setErrorMessage(null);
+        setFailedPhotoUrl(null);
         setPrintNotice(null);
         setSelectedGuest(null);
         setSelectedCardToken(null);
@@ -424,6 +443,58 @@ export default function VerifyScreen() {
                     if (staff) {
                         await cacheStaff(staff);
                         if (mountedRef.current) setResolution({ kind: 'staff', staff });
+                        return;
+                    }
+                }
+
+                // Organizer endpoints may not cover every card QR token (for
+                // example Hakuna's full verify-card URL). Before reporting a
+                // miss, resolve against the synced roster already on device.
+                if (isSearchQuery) {
+                    const localMatches =
+                        await searchLocalGuests(scannedCode);
+                    if (localMatches.length > 0) {
+                        for (const guest of localMatches) {
+                            await cacheGuest(guest);
+                        }
+                        if (!mountedRef.current) return;
+                        if (localMatches.length === 1) {
+                            setSelectedGuest(localMatches[0]);
+                            setSelectedCardToken(
+                                guestCardTokenForQuery(
+                                    localMatches[0],
+                                    scannedCode
+                                )
+                            );
+                            setResolution({
+                                kind: 'guest',
+                                guest: localMatches[0],
+                            });
+                        } else {
+                            setResolution({
+                                kind: 'ambiguous',
+                                matches: localMatches,
+                            });
+                        }
+                        return;
+                    }
+                } else {
+                    const localGuest =
+                        await findLocalGuestByTicket(scannedCode);
+                    if (localGuest) {
+                        if (mountedRef.current) {
+                            setSelectedGuest(localGuest);
+                            setSelectedCardToken(
+                                guestCardTokenForQuery(
+                                    localGuest,
+                                    scannedCode
+                                )
+                            );
+                            setResolution({
+                                kind: 'guest',
+                                guest: localGuest,
+                            });
+                        }
                         return;
                     }
                 }
@@ -871,11 +942,12 @@ export default function VerifyScreen() {
         return (
             <View style={styles.cardPassList}>
                 <View style={styles.cardPassHeader}>
-                    {card.photo_url ? (
-                        <Image
+                    {isOnline && card.photo_url ? (
+                        <ExpoImage
                             source={{ uri: card.photo_url }}
                             style={styles.memberThumb}
-                            resizeMode="cover"
+                            contentFit="cover"
+                            cachePolicy="none"
                         />
                     ) : (
                         <View
@@ -1081,9 +1153,12 @@ export default function VerifyScreen() {
         const displayPhoto = isFamilyMember
             ? selectedCard?.photo_url
             : (guest.photo_url ?? selectedCard?.photo_url);
+        const checkedInToday = selectedCard
+            ? isCardAccreditedToday(selectedCard)
+            : guest.is_checked_in_today;
         const checkedIn = selectedCard
             ? isCardUnavailable(selectedCard)
-            : guest.is_checked_in_today;
+            : guest.is_checked_in_today && !repeatSameDay;
         const alreadyEvent = findTodayAccreditationEvent(
             todayActivity,
             guest,
@@ -1102,13 +1177,17 @@ export default function VerifyScreen() {
                     {displayName}
                 </Text>
 
-                {displayPhoto ? (
-                    <Image
+                {isOnline &&
+                displayPhoto &&
+                failedPhotoUrl !== displayPhoto ? (
+                    <ExpoImage
                         source={{ uri: displayPhoto }}
                         style={styles.guestPhoto}
-                        resizeMode="cover"
+                        contentFit="cover"
+                        cachePolicy="none"
+                        onError={() => setFailedPhotoUrl(displayPhoto)}
                     />
-                ) : isFamilyMember ? (
+                ) : isFamilyMember || displayPhoto ? (
                     <View
                         style={[styles.guestPhoto, styles.guestPhotoPlaceholder]}
                     >
@@ -1221,18 +1300,18 @@ export default function VerifyScreen() {
                     <View
                         style={[
                             styles.statePill,
-                            checkedIn ? styles.stateOn : styles.stateOff,
+                            checkedInToday ? styles.stateOn : styles.stateOff,
                         ]}
                     >
                         <Text
                             style={[
                                 styles.stateText,
-                                { color: checkedIn ? '#15803D' : '#6B7280' },
+                                { color: checkedInToday ? '#15803D' : '#6B7280' },
                             ]}
                         >
-                            {checkedIn && alreadyEvent
+                            {checkedInToday && alreadyEvent
                                 ? alreadyAtMessage(alreadyEvent)
-                                : checkedIn
+                                : checkedInToday
                                   ? `${isLifetime ? 'Accredited' : 'Checked in'} ${describeTime(guest.accredited_today)}`
                                   : isLifetime
                                     ? 'Not accredited yet'
@@ -1262,14 +1341,16 @@ export default function VerifyScreen() {
 
                 {renderContextSelector()}
 
-                {checkedIn && alreadyEvent && !outcome ? (
+                {checkedInToday && alreadyEvent && !outcome ? (
                     <View style={[styles.banner, styles.bannerWarning]}>
                         <Text style={styles.bannerTitle}>Already accredited</Text>
                         <Text style={styles.bannerText}>
                             {alreadyAtMessage(alreadyEvent)}
                         </Text>
                         <Text style={[styles.bannerText, { marginTop: 4 }]}>
-                            Do not check in again. Redirect the guest.
+                            {repeatSameDay
+                                ? 'A repeat check-in on the same date is allowed if the organizer still permits it.'
+                                : 'Do not check in again. Redirect the guest.'}
                         </Text>
                     </View>
                 ) : null}

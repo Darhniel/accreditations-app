@@ -326,6 +326,14 @@ export function extractOrganizerCode(raw: string): string {
                 return query[1].trim();
             }
         }
+        // Some organizers put the real token in the URL fragment (for example
+        // `https://ekochristmasportal.com/verify-card#<uuid>`). The fragment is
+        // part of the token, so keep the complete URL instead of taking the
+        // last path segment (`verify-card`), which matches nothing.
+        const hashIndex = trimmed.indexOf('#');
+        if (hashIndex >= 0 && trimmed.slice(hashIndex + 1).trim()) {
+            return trimmed;
+        }
         const segments = trimmed.split(/[?#]/)[0].split('/').filter(Boolean);
         const last = segments[segments.length - 1] ?? '';
         return last.replace(/\.(png|jpe?g|svg|webp)$/i, '').trim();

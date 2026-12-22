@@ -1,4 +1,5 @@
 import type { ActivityLog, GuestSummary, OrganizerPassCard } from '@/types';
+import { getActiveOrganizerRecipe } from './organizerProfiles';
 import { getServerDate, isServerToday } from './serverTime';
 
 export interface GuestMemberRow {
@@ -14,11 +15,36 @@ export interface GuestMemberRow {
 
 const cardKey = (card: OrganizerPassCard) => card.token.trim().toLowerCase();
 
-export function isCardUnavailable(card: OrganizerPassCard): boolean {
-    const accreditedToday =
+/** True when the card's record says it was already used today. */
+export function isCardAccreditedToday(card: OrganizerPassCard): boolean {
+    return (
         card.is_accredited === true &&
         (!card.accredited_at ||
-            isServerToday(card.accredited_at.slice(0, 10)));
+            isServerToday(card.accredited_at.slice(0, 10)))
+    );
+}
+
+function recipeAllowsRepeatSameDay(): boolean {
+    try {
+        return (
+            getActiveOrganizerRecipe().accreditation.repeat_same_day === true
+        );
+    } catch {
+        return false;
+    }
+}
+
+export function isCardUnavailable(card: OrganizerPassCard): boolean {
+    const accreditedToday = isCardAccreditedToday(card);
+    // Some organizers (for example Hakuna Matata) allow repeated scans on the
+    // same Africa/Lagos date even after the day's allowance is used up. Only
+    // the server can tell whether a repeat is valid, so do not block locally.
+    if (
+        recipeAllowsRepeatSameDay() &&
+        accreditedToday
+    ) {
+        return false;
+    }
     return (
         accreditedToday ||
         card.can_accredit === false ||

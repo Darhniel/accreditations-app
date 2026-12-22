@@ -8,6 +8,7 @@ import {
     fetchOrganizerRoster,
     fetchRecipeContextValues,
     searchOrganizerRoster,
+    setDeviceNameProvider,
 } from './engine';
 
 const jsonResponse = (body: unknown, status = 200): Response =>
@@ -406,6 +407,71 @@ describe('Hakuna Matata recipe v2', () => {
         });
     });
 
+    it('fails the roster download when any guest card details cannot be fetched', async () => {
+        fetchMock
+            .mockResolvedValueOnce(
+                jsonResponse({
+                    status: 200,
+                    count: 1,
+                    limit: 100,
+                    offset: 0,
+                    guests: [hakunaGuest],
+                })
+            )
+            .mockRejectedValueOnce(new TypeError('detail request failed'));
+
+        await expect(fetchOrganizerRoster(HAKUNA_RECIPE)).rejects.toThrow(
+            'Could not reach the organizer accreditation service.'
+        );
+    });
+
+    it('fails the roster download when a guest detail response omits cards', async () => {
+        fetchMock
+            .mockResolvedValueOnce(
+                jsonResponse({
+                    status: 200,
+                    count: 1,
+                    limit: 100,
+                    offset: 0,
+                    guests: [hakunaGuest],
+                })
+            )
+            .mockResolvedValueOnce(
+                jsonResponse({ status: 200, guest: hakunaGuest })
+            );
+
+        await expect(fetchOrganizerRoster(HAKUNA_RECIPE)).rejects.toThrow(
+            'did not return card details for booking EKO-MOB001'
+        );
+    });
+
+    it('fails the roster download when detail data omits a declared card', async () => {
+        fetchMock
+            .mockResolvedValueOnce(
+                jsonResponse({
+                    status: 200,
+                    count: 1,
+                    limit: 100,
+                    offset: 0,
+                    guests: [{ ...hakunaGuest, number_of_cards: 2 }],
+                })
+            )
+            .mockResolvedValueOnce(
+                jsonResponse({
+                    status: 200,
+                    guest: {
+                        ...hakunaGuest,
+                        number_of_cards: 2,
+                        cards: [hakunaCards[0]],
+                    },
+                })
+            );
+
+        await expect(fetchOrganizerRoster(HAKUNA_RECIPE)).rejects.toThrow(
+            'returned 1 of 2 cards for booking EKO-MOB001'
+        );
+    });
+
     it('resolves a card QR token through card lookup with the card highlighted', async () => {
         fetchMock.mockResolvedValueOnce(
             jsonResponse({
@@ -445,6 +511,12 @@ describe('Hakuna Matata recipe v2', () => {
                     count: 1,
                     guests: [hakunaGuest],
                 })
+            )
+            .mockResolvedValueOnce(
+                jsonResponse({
+                    status: 200,
+                    guest: { ...hakunaGuest, cards: hakunaCards },
+                })
             );
 
         const matches = await searchOrganizerRoster(
@@ -458,6 +530,7 @@ describe('Hakuna Matata recipe v2', () => {
         );
         expect(matches).toHaveLength(1);
         expect(matches[0].unique_code).toBe('EKO-MOB001');
+        expect(matches[0].cards).toHaveLength(2);
     });
 
     it('refuses to accredit without a selected accreditation point', async () => {
@@ -520,6 +593,32 @@ describe('Hakuna Matata recipe v2', () => {
             accreditation_point_name: 'Gate A',
             card_used_value: '1 of 3 days',
         });
+    });
+
+    it('sends the registered device name with a check-in', async () => {
+        setDeviceNameProvider(() => 'Gate A Scanner 1');
+        try {
+            fetchMock.mockResolvedValueOnce(
+                jsonResponse({
+                    status: 200,
+                    message: 'Guest accredited successfully.',
+                    guest: { ...hakunaGuest, cards: hakunaCards },
+                })
+            );
+
+            await accreditGuestWithRecipe(HAKUNA_RECIPE, 1, 'guest_id', {
+                accreditation_point_id: 4,
+            });
+
+            const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+            expect(JSON.parse(String(init.body))).toEqual({
+                guest_id: 1,
+                accreditation_point_id: 4,
+                device_name: 'Gate A Scanner 1',
+            });
+        } finally {
+            setDeviceNameProvider(() => '');
+        }
     });
 
     it('turns a 400 is_already_accredited (no days left) into an already result', async () => {

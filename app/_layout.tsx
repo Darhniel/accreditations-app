@@ -3,7 +3,13 @@ import { useEffect } from 'react';
 import { StatusBar } from 'expo-status-bar';
 import * as SplashScreen from 'expo-splash-screen';
 import { AuthProvider, useAuth } from '@/context/AuthContext';
+import { setDeviceNameProvider } from '@/services/organizerRecipes/engine';
+import { getTerminalDeviceName } from '@/services/deviceIdentity';
 
+
+// Organizers such as Hakuna Matata save the scanner's device name with every
+// check-in, so the recipe engine reads it from the platform at request time.
+setDeviceNameProvider(getTerminalDeviceName);
 
 SplashScreen.preventAutoHideAsync()
 
