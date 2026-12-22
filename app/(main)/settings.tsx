@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useCallback, useState } from 'react';
 import {
     ActivityIndicator,
     Alert,
@@ -12,7 +12,7 @@ import {
     TouchableOpacity,
     View,
 } from 'react-native';
-import { useRouter } from 'expo-router';
+import { useFocusEffect, useRouter } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@react-native-vector-icons/ionicons';
@@ -21,6 +21,9 @@ import * as WebBrowser from 'expo-web-browser';
 import Constants from 'expo-constants';
 
 import { useAuth } from '@/context/AuthContext';
+import { useTerminalLocation } from '@/hooks/useTerminalLocation';
+import { getPendingCount } from '@/services/database';
+import type { TerminalStand } from '@/services/terminalStand';
 import {
     ACCOUNT_DELETION_URL,
     PRIVACY_POLICY_URL,
@@ -86,12 +89,74 @@ export default function SettingsScreen() {
     const router = useRouter();
     const insets = useSafeAreaInsets();
     const { signOut, user } = useAuth();
+    const {
+        stand,
+        setStand,
+        stands,
+        loading: standLoading,
+        standsLoading,
+        refreshStands,
+    } = useTerminalLocation();
+    const [pendingQueueCount, setPendingQueueCount] = useState(0);
+    const [standModalVisible, setStandModalVisible] = useState(false);
+    const [savingStand, setSavingStand] = useState(false);
     const [deleting, setDeleting] = useState(false);
     const [passwordModalVisible, setPasswordModalVisible] = useState(false);
     const [password, setPassword] = useState('');
     const [passwordError, setPasswordError] = useState('');
 
     const appVersion = Constants.expoConfig?.version ?? '1.0.0';
+
+    const refreshPendingCount = useCallback(async () => {
+        try {
+            setPendingQueueCount(await getPendingCount());
+        } catch {
+            setPendingQueueCount(0);
+        }
+    }, []);
+
+    useFocusEffect(
+        useCallback(() => {
+            void refreshPendingCount();
+        }, [refreshPendingCount])
+    );
+
+    const openStandPicker = async () => {
+        await refreshPendingCount();
+        setStandModalVisible(true);
+        void refreshStands();
+    };
+
+    const chooseStand = async (next: TerminalStand) => {
+        if (savingStand) return;
+        let pendingNow = pendingQueueCount;
+        try {
+            pendingNow = await getPendingCount();
+            setPendingQueueCount(pendingNow);
+        } catch {
+            // Keep the last known count if the queue cannot be read.
+        }
+        if (next === stand) {
+            setStandModalVisible(false);
+            return;
+        }
+        if (pendingNow > 0) {
+            Alert.alert(
+                'Sync queued check-ins first',
+                `This device has ${pendingNow} queued action${pendingNow === 1 ? '' : 's'}. Sync the queue before changing the stand so each check-in keeps the stand where it was scanned.`
+            );
+            return;
+        }
+        setSavingStand(true);
+        try {
+            await setStand(next);
+            setStandModalVisible(false);
+        } catch (error) {
+            Alert.alert('Could not save stand', errorMessage(error));
+        } finally {
+            setSavingStand(false);
+        }
+    };
 
     const openPrivacyPolicy = async () => {
         if (!PRIVACY_POLICY_URL) {
@@ -259,6 +324,24 @@ export default function SettingsScreen() {
                     />
                 </View>
 
+                <Text style={styles.sectionTitle}>Terminal</Text>
+                <View style={styles.card}>
+                    <SettingsRow
+                        icon="location-outline"
+                        label="Terminal stand"
+                        detail={
+                            standLoading || standsLoading
+                                ? 'Loading…'
+                                : stand
+                                  ? `${stand}${pendingQueueCount > 0 ? ` · ${pendingQueueCount} queued (sync before changing)` : ''}`
+                                  : stands.length > 0
+                                    ? 'Choose a stand'
+                                    : 'Connect to the internet to load stands'
+                        }
+                        onPress={() => void openStandPicker()}
+                    />
+                </View>
+
                 <Text style={styles.sectionTitle}>Account</Text>
                 <View style={styles.card}>
                     <SettingsRow
@@ -283,6 +366,87 @@ export default function SettingsScreen() {
 
                 <Text style={styles.version}>Accredit Interactive v{appVersion}</Text>
             </ScrollView>
+
+            <Modal
+                visible={standModalVisible}
+                transparent
+                animationType="fade"
+                onRequestClose={() => {
+                    if (!savingStand) setStandModalVisible(false);
+                }}
+            >
+                <View style={styles.modalBackdrop}>
+                    <View style={styles.modalCard}>
+                        <Text style={styles.modalTitle}>Terminal stand</Text>
+                        <Text style={styles.modalBody}>
+                            Choose the accreditation point for this device.
+                            Check-ins and the activity log use this stand.
+                        </Text>
+                        {pendingQueueCount > 0 ? (
+                            <View style={styles.standWarning}>
+                                <Text style={styles.standWarningText}>
+                                    {pendingQueueCount} queued action
+                                    {pendingQueueCount === 1 ? '' : 's'}.
+                                    Sync the queue before changing the stand.
+                                </Text>
+                            </View>
+                        ) : null}
+                        {stands.length === 0 ? (
+                            <Text style={styles.standWarningText}>
+                                No stands loaded. Connect to the internet and
+                                open this list again.
+                            </Text>
+                        ) : null}
+                        {stands.map((option) => {
+                            const active = option === stand;
+                            const blocked =
+                                pendingQueueCount > 0 && !active;
+                            return (
+                                <TouchableOpacity
+                                    key={option}
+                                    style={[
+                                        styles.standOption,
+                                        active && styles.standOptionActive,
+                                        blocked && styles.standOptionDisabled,
+                                    ]}
+                                    disabled={savingStand}
+                                    onPress={() => void chooseStand(option)}
+                                    accessibilityRole="button"
+                                    accessibilityLabel={`Stand ${option}`}
+                                >
+                                    <Text
+                                        style={[
+                                            styles.standOptionText,
+                                            active &&
+                                                styles.standOptionTextActive,
+                                        ]}
+                                    >
+                                        {option}
+                                    </Text>
+                                    {active ? (
+                                        <Ionicons
+                                            name="checkmark-circle"
+                                            size={20}
+                                            color="#166534"
+                                        />
+                                    ) : null}
+                                </TouchableOpacity>
+                            );
+                        })}
+                        <TouchableOpacity
+                            style={[
+                                styles.modalButton,
+                                styles.modalCancel,
+                                styles.standClose,
+                            ]}
+                            onPress={() => setStandModalVisible(false)}
+                            disabled={savingStand}
+                        >
+                            <Text style={styles.modalCancelText}>Close</Text>
+                        </TouchableOpacity>
+                    </View>
+                </View>
+            </Modal>
 
             <Modal
                 visible={passwordModalVisible}
@@ -475,6 +639,32 @@ const styles = StyleSheet.create({
     modalButtonDisabled: { opacity: 0.6 },
     modalCancel: { backgroundColor: '#F3F4F6' },
     modalCancelText: { color: '#374151', fontWeight: '600', fontSize: 15 },
+    standWarning: {
+        backgroundColor: '#FEF3C7',
+        borderWidth: 1,
+        borderColor: '#FDE68A',
+        borderRadius: 10,
+        padding: 12,
+        marginTop: 12,
+    },
+    standWarningText: { color: '#92400E', fontSize: 13, lineHeight: 19, fontWeight: '600' },
+    standOption: {
+        flexDirection: 'row',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        borderWidth: 1,
+        borderColor: '#E5E7EB',
+        backgroundColor: '#FFF',
+        borderRadius: 10,
+        paddingVertical: 14,
+        paddingHorizontal: 16,
+        marginTop: 10,
+    },
+    standOptionActive: { borderColor: '#86EFAC', backgroundColor: '#F0FDF4' },
+    standOptionDisabled: { opacity: 0.5 },
+    standOptionText: { fontSize: 15, fontWeight: '600', color: '#111827' },
+    standOptionTextActive: { color: '#166534' },
+    standClose: { marginTop: 16 },
     modalDelete: { backgroundColor: '#B91C1C' },
     modalDeleteText: { color: '#FFF', fontWeight: '600', fontSize: 15 },
 });

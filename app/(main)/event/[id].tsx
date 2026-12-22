@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
     ActivityIndicator,
     Alert,
+    AppState,
     FlatList,
     Keyboard,
     Modal,
@@ -39,9 +40,9 @@ import {
     getCachedStaffCount,
     getConflictCount,
     getLocalActivityLog,
+    getLocalQueuedCheckInLog,
     getPendingCount,
     getRecentConflicts,
-    getRosterLastSynced,
     retryConflicts,
     searchLocalGuests,
 } from '@/services/database';
@@ -50,19 +51,30 @@ import { resolveOrganizerProfileForEvent } from '@/services/organizerProfiles';
 import { ensureOrganizerProfileForEvent } from '@/services/organizerProfileSwitch';
 import { UnsupportedOrganizerError } from '@/services/organizerRecipes';
 import ResultModal from '../../../components/ResultModal';
-import { printOrganizerSlip } from '@/services/terminalHardware';
+import {
+    getTerminalHardwareStatus,
+    isTerminalHardwareAvailable,
+    printOrganizerSlip,
+} from '@/services/terminalHardware';
 import { guestMemberRows } from '@/services/guestMembers';
+import { useTerminalLocation } from '@/hooks/useTerminalLocation';
+import { buildReprintSlipPayload } from '@/services/reprintPayload';
+import { normalizeStandLabel } from '@/services/terminalStand';
+import { isServerToday } from '@/services/serverTime';
 
 const ROSTER_TTL_MS = 5 * 60 * 1000;
 
-function activityForGuest(guest: GuestSummary): ActivityLog {
+function activityForGuest(
+    guest: GuestSummary,
+    locationName: string | null = null
+): ActivityLog {
     const now = new Date();
     return {
         id: guest.id,
         guest_name: guest.names,
         category_name: guest.category_name,
         verified_by_name: null,
-        location_name: null,
+        location_name: locationName,
         date: guest.accredited_today?.date ?? now.toISOString().slice(0, 10),
         time:
             guest.accredited_today?.time ??
@@ -134,7 +146,6 @@ export default function CheckInScreen() {
     >('loading');
     const [cachedGuestCount, setCachedGuestCount] = useState(0);
     const [cachedStaffCount, setCachedStaffCount] = useState(0);
-    const [lastSynced, setLastSynced] = useState<number | null>(null);
 
     const [syncStatus, setSyncStatus] = useState<{
         active: boolean;
@@ -158,6 +169,18 @@ export default function CheckInScreen() {
     const rootRef = useRef<React.ComponentRef<typeof View>>(null);
     const searchBoxRef = useRef<React.ComponentRef<typeof View>>(null);
     const { height: windowHeight } = useWindowDimensions();
+    const { stand } = useTerminalLocation();
+    const [queuedLog, setQueuedLog] = useState<ActivityLog[]>([]);
+    const [hasPrinter, setHasPrinter] = useState(false);
+    const [printerReady, setPrinterReady] = useState(false);
+    const [reprintNotice, setReprintNotice] = useState<{
+        tone: 'success' | 'error';
+        message: string;
+    } | null>(null);
+    const [reprintingKey, setReprintingKey] = useState<string | null>(null);
+    const reprintNoticeTimer = useRef<ReturnType<typeof setTimeout> | null>(
+        null
+    );
     const [keyboardHeight, setKeyboardHeight] = useState(0);
     const [dropdownFrame, setDropdownFrame] = useState<{
         top: number;
@@ -213,8 +236,44 @@ export default function CheckInScreen() {
         return () => {
             mountedRef.current = false;
             abortRef.current?.abort();
+            if (reprintNoticeTimer.current) {
+                clearTimeout(reprintNoticeTimer.current);
+            }
         };
     }, []);
+
+    const refreshPrinterStatus = useCallback(() => {
+        const available = isTerminalHardwareAvailable();
+        const status = getTerminalHardwareStatus();
+        setHasPrinter(available);
+        setPrinterReady(Boolean(available && status?.ready));
+    }, []);
+
+    useEffect(() => {
+        const initial = setTimeout(refreshPrinterStatus, 0);
+        const timer = setInterval(refreshPrinterStatus, 30_000);
+        const subscription = AppState.addEventListener('change', (state) => {
+            if (state === 'active') refreshPrinterStatus();
+        });
+        return () => {
+            clearTimeout(initial);
+            clearInterval(timer);
+            subscription.remove();
+        };
+    }, [refreshPrinterStatus]);
+
+    const showReprintNotice = useCallback(
+        (tone: 'success' | 'error', message: string) => {
+            setReprintNotice({ tone, message });
+            if (reprintNoticeTimer.current) {
+                clearTimeout(reprintNoticeTimer.current);
+            }
+            reprintNoticeTimer.current = setTimeout(() => {
+                if (mountedRef.current) setReprintNotice(null);
+            }, 5000);
+        },
+        []
+    );
 
     // ==========================================
     // AUTO-DISMISS RESULT MODAL
@@ -261,16 +320,14 @@ export default function CheckInScreen() {
     }, [eventId]);
 
     const hydrateFromCache = useCallback(async () => {
-        const [guestCount, staffCount, syncedAt, log] = await Promise.all([
+        const [guestCount, staffCount, log] = await Promise.all([
             getCachedGuestCount(),
             getCachedStaffCount(),
-            getRosterLastSynced(),
             getLocalActivityLog(),
         ]);
         if (mountedRef.current) {
             setCachedGuestCount(guestCount);
             setCachedStaffCount(staffCount);
-            setLastSynced(syncedAt);
             if (log.length > 0) setActivityLog(log);
         }
         return { guestCount, staffCount };
@@ -377,7 +434,6 @@ export default function CheckInScreen() {
                 if (!hasActivityFeed) {
                     setActivityLog(toOrganizerActivityLog(guests, !isLifetime));
                 }
-                setLastSynced(Date.now());
                 lastFetchRef.current = Date.now();
 
                 if (supportsStaff) {
@@ -459,7 +515,10 @@ export default function CheckInScreen() {
                     });
                     if (event.guest) {
                         setActivityLog((previous) => [
-                            activityForGuest(event.guest as GuestSummary),
+                            activityForGuest(
+                                event.guest as GuestSummary,
+                                stand
+                            ),
                             ...previous.filter(
                                 (entry) => entry.id !== event.guest?.id
                             ),
@@ -525,14 +584,67 @@ export default function CheckInScreen() {
         return () => {
             unsubscribe();
         };
-    }, [eventId, updateQueueState]);
+    }, [eventId, stand, updateQueueState]);
 
     useFocusEffect(
         useCallback(() => {
             void loadEventData();
             void updateQueueState();
-        }, [loadEventData, updateQueueState])
+            refreshPrinterStatus();
+        }, [loadEventData, updateQueueState, refreshPrinterStatus])
     );
+
+    // Queued check-ins show under the current stand until they sync. The stand
+    // cannot change while the queue has pending actions.
+    useEffect(() => {
+        let active = true;
+        if (!hasActivityFeed || !stand) {
+            const timer = setTimeout(() => setQueuedLog([]), 0);
+            return () => {
+                active = false;
+                clearTimeout(timer);
+            };
+        }
+        getLocalQueuedCheckInLog(stand, eventId)
+            .then((rows) => {
+                if (active && mountedRef.current) {
+                    setQueuedLog(rows.filter((row) => isServerToday(row.date)));
+                }
+            })
+            .catch(() => {
+                if (active && mountedRef.current) setQueuedLog([]);
+            });
+        return () => {
+            active = false;
+        };
+    }, [eventId, hasActivityFeed, isOnline, pendingCount, stand]);
+
+    // Refresh the server activity log while the terminal is online and in the
+    // foreground so check-ins from other devices appear quickly.
+    useEffect(() => {
+        if (!isOnline || !hasActivityFeed) return;
+        let active = true;
+        let polling = false;
+        const poll = async () => {
+            if (polling || AppState.currentState !== 'active') return;
+            polling = true;
+            try {
+                const feed = await getOrganizerActivityLog();
+                if (active && mountedRef.current) setActivityLog(feed);
+            } catch (error) {
+                if (!isAbortError(error)) {
+                    console.warn('Activity log poll failed:', error);
+                }
+            } finally {
+                polling = false;
+            }
+        };
+        const timer = setInterval(() => void poll(), 8000);
+        return () => {
+            active = false;
+            clearInterval(timer);
+        };
+    }, [hasActivityFeed, isOnline]);
 
     // Refresh the roster when connectivity returns, but the TTL still prevents
     // a download on every focus change. Defer so state updates are not
@@ -659,15 +771,84 @@ export default function CheckInScreen() {
             ? `${rosterProgress.loaded.toLocaleString()} / ${rosterProgress.total.toLocaleString()}`
             : rosterProgress.loaded.toLocaleString()
         : '';
-    const lastSyncedLabel = lastSynced
-        ? new Date(lastSynced).toLocaleTimeString([], {
-            hour: '2-digit',
-            minute: '2-digit',
-        })
-        : 'never';
     const rosterSummary = supportsStaff
         ? `${cachedGuestCount.toLocaleString()} guests and ${cachedStaffCount.toLocaleString()} staff cached`
         : `${cachedGuestCount.toLocaleString()} guests cached`;
+
+    const filteredActivity = useMemo(() => {
+        const todayLog = isLifetime
+            ? activityLog
+            : activityLog.filter((item) => isServerToday(item.date));
+        if (!hasActivityFeed) return todayLog;
+        if (!stand) return [];
+        const target = normalizeStandLabel(stand);
+        return todayLog.filter(
+            (item) =>
+                Boolean(item.location_name?.trim()) &&
+                normalizeStandLabel(item.location_name ?? '') === target
+        );
+    }, [activityLog, hasActivityFeed, isLifetime, stand]);
+
+    const displayedActivity = useMemo(() => {
+        if (!hasActivityFeed) return filteredActivity;
+        return [...queuedLog, ...filteredActivity];
+    }, [filteredActivity, hasActivityFeed, queuedLog]);
+
+    const canReprint = isOnline && hasPrinter && printerReady;
+
+    const activityKey = (item: ActivityLog) =>
+        `${item.id}:${item.date}:${item.time}:${item.card_used ?? ''}`;
+
+    const handleReprint = async (item: ActivityLog) => {
+        if (!canReprint || reprintingKey !== null) return;
+        const key = activityKey(item);
+        setReprintingKey(key);
+        try {
+            const payload = await buildReprintSlipPayload(item, {
+                online: isOnline,
+            });
+            if (!payload) {
+                void Haptics.notificationAsync(
+                    Haptics.NotificationFeedbackType.Warning
+                ).catch(() => undefined);
+                showReprintNotice(
+                    'error',
+                    'Slip data not found for this guest. Open the guest once or refresh online.'
+                );
+                return;
+            }
+            const outcome = await printOrganizerSlip(payload);
+            if (outcome.printed) {
+                void Haptics.notificationAsync(
+                    Haptics.NotificationFeedbackType.Success
+                ).catch(() => undefined);
+                showReprintNotice(
+                    'success',
+                    outcome.message ?? 'Slip sent to the printer.'
+                );
+            } else {
+                void Haptics.notificationAsync(
+                    Haptics.NotificationFeedbackType.Error
+                ).catch(() => undefined);
+                showReprintNotice(
+                    'error',
+                    outcome.message ?? 'Slip not printed.'
+                );
+            }
+        } catch (error) {
+            void Haptics.notificationAsync(
+                Haptics.NotificationFeedbackType.Error
+            ).catch(() => undefined);
+            showReprintNotice(
+                'error',
+                error instanceof Error
+                    ? `Slip not printed: ${error.message}`
+                    : 'Slip not printed.'
+            );
+        } finally {
+            if (mountedRef.current) setReprintingKey(null);
+        }
+    };
 
     if (!profile) {
         return (
@@ -780,15 +961,98 @@ export default function CheckInScreen() {
                                           : 'Could not prepare the guest list. Pull to refresh.'}
                             </Text>
                         </View>
-                        <Text style={styles.lastSyncedText}>
-                            Roster last updated: {lastSyncedLabel}
-                        </Text>
+                        <View style={styles.statusRow}>
+                            {stand ? (
+                                <View style={[styles.standBanner, styles.statusBanner]}>
+                                    <Ionicons
+                                        name="location-outline"
+                                        size={16}
+                                        color="#166534"
+                                    />
+                                    <Text
+                                        style={styles.standBannerText}
+                                        numberOfLines={1}
+                                    >
+                                        Terminal stand: {stand}
+                                    </Text>
+                                </View>
+                            ) : (
+                                <View
+                                    style={[
+                                        styles.standWarningBanner,
+                                        styles.statusBanner,
+                                    ]}
+                                >
+                                    <Text style={styles.standWarningBannerText}>
+                                        No terminal stand. Choose one in Settings.
+                                    </Text>
+                                </View>
+                            )}
+
+                            {Platform.OS === 'android' && (
+                                <View
+                                    style={[
+                                        styles.printerBanner,
+                                        styles.statusBanner,
+                                        printerReady
+                                            ? styles.printerReady
+                                            : styles.printerOffline,
+                                    ]}
+                                >
+                                    <Ionicons
+                                        name="print-outline"
+                                        size={16}
+                                        color={
+                                            printerReady ? '#166534' : '#B91C1C'
+                                        }
+                                    />
+                                    <Text
+                                        style={[
+                                            styles.printerBannerText,
+                                            printerReady
+                                                ? styles.printerReadyText
+                                                : styles.printerOfflineText,
+                                        ]}
+                                        numberOfLines={1}
+                                    >
+                                        {hasPrinter
+                                            ? printerReady
+                                                ? 'Printer Ready'
+                                                : 'Printer Offline'
+                                            : 'No terminal printer'}
+                                    </Text>
+                                </View>
+                            )}
+                        </View>
+
+                        {reprintNotice && (
+                            <View
+                                style={[
+                                    styles.reprintNotice,
+                                    reprintNotice.tone === 'success'
+                                        ? styles.reprintNoticeSuccess
+                                        : styles.reprintNoticeError,
+                                ]}
+                            >
+                                <Text
+                                    style={[
+                                        styles.reprintNoticeText,
+                                        reprintNotice.tone === 'success'
+                                            ? styles.reprintNoticeSuccessText
+                                            : styles.reprintNoticeErrorText,
+                                    ]}
+                                >
+                                    {reprintNotice.message}
+                                </Text>
+                            </View>
+                        )}
 
                         {!isOnline && (
                             <View style={styles.offlineBanner}>
                                 <Text style={styles.offlineBannerText}>
-                                    Offline mode — codes are checked against the cached
-                                    roster and actions are queued to sync when online.
+                                    {hasPrinter
+                                        ? 'Terminal offline — reprinting disabled until connection is restored.'
+                                        : 'Offline mode — codes are checked against the cached roster and actions are queued to sync when online.'}
                                 </Text>
                             </View>
                         )}
@@ -904,13 +1168,14 @@ export default function CheckInScreen() {
 
                         <Text style={styles.sectionTitle}>
                             {isLifetime ? 'Accredited Guests' : "Today's Check-ins"}
+                            {hasActivityFeed && stand ? ` · ${stand}` : ''}
                         </Text>
             </ScrollView>
 
             <FlatList
                 style={styles.activityList}
-                data={activityLog}
-                keyExtractor={(item) => item.id.toString()}
+                data={displayedActivity}
+                keyExtractor={activityKey}
                 keyboardShouldPersistTaps="handled"
                 keyboardDismissMode={Platform.OS === 'ios' ? 'interactive' : 'on-drag'}
                 refreshControl={
@@ -922,34 +1187,75 @@ export default function CheckInScreen() {
                         colors={['#111827']}
                     />
                 }
-                renderItem={({ item }) => (
-                    <View style={styles.activityRow}>
-                        <View style={styles.activityItem}>
-                            <View
-                                style={[
-                                    styles.activityDot,
-                                    {
-                                        backgroundColor: item.is_accredited
-                                            ? '#22C55E'
-                                            : '#EF4444',
-                                    },
-                                ]}
-                            />
-                            <View style={styles.activityInfo}>
-                                <Text style={styles.activityName}>{item.guest_name}</Text>
-                                <Text style={styles.activityMeta}>
-                                    {item.location_name ? `${item.location_name} • ` : ''}
-                                    {item.time}
-                                </Text>
+                renderItem={({ item }) => {
+                    const key = activityKey(item);
+                    const isPrintingRow = reprintingKey === key;
+                    const buttonDisabled =
+                        !canReprint || reprintingKey !== null;
+                    return (
+                        <View style={styles.activityRow}>
+                            <View style={styles.activityItem}>
+                                <View
+                                    style={[
+                                        styles.activityDot,
+                                        {
+                                            backgroundColor: item.is_accredited
+                                                ? '#22C55E'
+                                                : '#EF4444',
+                                        },
+                                    ]}
+                                />
+                                <View style={styles.activityInfo}>
+                                    <Text style={styles.activityName}>
+                                        {item.guest_name}
+                                    </Text>
+                                    <Text style={styles.activityMeta}>
+                                        {item.location_name
+                                            ? `${item.location_name} • `
+                                            : ''}
+                                        {item.time}
+                                    </Text>
+                                </View>
+                                <TouchableOpacity
+                                    style={[
+                                        styles.reprintRowBtn,
+                                        buttonDisabled
+                                            ? styles.reprintRowBtnDisabled
+                                            : null,
+                                    ]}
+                                    disabled={buttonDisabled}
+                                    onPress={() => void handleReprint(item)}
+                                    accessibilityRole="button"
+                                    accessibilityLabel={`Reprint slip for ${item.guest_name}`}
+                                >
+                                    {isPrintingRow ? (
+                                        <ActivityIndicator
+                                            size="small"
+                                            color="#111827"
+                                        />
+                                    ) : (
+                                        <Ionicons
+                                            name="print-outline"
+                                            size={20}
+                                            color={
+                                                buttonDisabled
+                                                    ? '#9CA3AF'
+                                                    : '#111827'
+                                            }
+                                        />
+                                    )}
+                                </TouchableOpacity>
                             </View>
                         </View>
-                    </View>
-                )}
+                    );
+                }}
                 ListEmptyComponent={
                     <Text style={styles.emptyText}>
-                        {isLifetime
-                            ? 'No guests accredited yet.'
-                            : 'No check-ins yet for today.'}
+                        {hasActivityFeed && !stand
+                            ? 'Choose a terminal stand in Settings to see its check-ins.'
+                            : isLifetime
+                              ? 'No guests accredited yet.'
+                              : 'No check-ins yet for today.'}
                     </Text>
                 }
                 contentContainerStyle={{ paddingBottom: insets.bottom + 32 }}
@@ -1129,9 +1435,26 @@ const styles = StyleSheet.create({
     rosterReady: { backgroundColor: '#F0FDF4', borderColor: '#BBF7D0' },
     rosterUnavailable: { backgroundColor: '#FEF2F2', borderColor: '#FECACA' },
     rosterBannerText: { flexShrink: 1, fontSize: 13, fontWeight: '600', color: '#1F2937', textAlign: 'center' },
-    lastSyncedText: { fontSize: 12, color: '#6B7280', textAlign: 'center', marginBottom: 12 },
     offlineBanner: { backgroundColor: '#FEF3C7', padding: 12, borderRadius: 12, marginBottom: 16, borderWidth: 1, borderColor: '#FDE68A' },
     offlineBannerText: { color: '#92400E', fontSize: 13, fontWeight: '600', textAlign: 'center' },
+    statusRow: { flexDirection: 'row', gap: 8, marginBottom: 10 },
+    statusBanner: { flex: 1, marginBottom: 0, paddingVertical: 8, paddingHorizontal: 10 },
+    standBanner: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, backgroundColor: '#F0FDF4', borderWidth: 1, borderColor: '#BBF7D0', borderRadius: 12, padding: 10 },
+    standBannerText: { flexShrink: 1, color: '#166534', fontSize: 13, fontWeight: '700' },
+    standWarningBanner: { backgroundColor: '#FEF2F2', borderWidth: 1, borderColor: '#FECACA', borderRadius: 12, padding: 10 },
+    standWarningBannerText: { color: '#B91C1C', fontSize: 13, fontWeight: '600', textAlign: 'center' },
+    printerBanner: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, borderRadius: 12, borderWidth: 1, padding: 10 },
+    printerReady: { backgroundColor: '#F0FDF4', borderColor: '#BBF7D0' },
+    printerOffline: { backgroundColor: '#FEF2F2', borderColor: '#FECACA' },
+    printerBannerText: { fontSize: 13, fontWeight: '700' },
+    printerReadyText: { color: '#166534' },
+    printerOfflineText: { color: '#B91C1C' },
+    reprintNotice: { borderRadius: 12, borderWidth: 1, padding: 10, marginBottom: 10 },
+    reprintNoticeSuccess: { backgroundColor: '#F0FDF4', borderColor: '#BBF7D0' },
+    reprintNoticeError: { backgroundColor: '#FEF2F2', borderColor: '#FECACA' },
+    reprintNoticeText: { fontSize: 13, fontWeight: '600', textAlign: 'center' },
+    reprintNoticeSuccessText: { color: '#166534' },
+    reprintNoticeErrorText: { color: '#B91C1C' },
     searchContainer: { marginBottom: 16 },
     searchBox: { flexDirection: 'row', alignItems: 'center' },
     searchInput: { backgroundColor: '#FFF', paddingVertical: 16, paddingHorizontal: 16, borderRadius: 12, borderWidth: 1, borderColor: '#E5E7EB', fontSize: 16, color: '#111827', flex: 1 },
@@ -1161,11 +1484,13 @@ const styles = StyleSheet.create({
     queueActionText: { color: '#1D4ED8', fontSize: 12, fontWeight: '700' },
     sectionTitle: { fontSize: 15, fontWeight: '600', color: '#6B7280', marginBottom: 12, textTransform: 'uppercase', letterSpacing: 0.5 },
     activityRow: { paddingHorizontal: 16, width: '100%', maxWidth: 720, alignSelf: 'center' },
-    activityItem: { flexDirection: 'row', backgroundColor: '#FFF', padding: 16, borderRadius: 12, borderWidth: 1, borderColor: '#E5E7EB', marginBottom: 8 },
+    activityItem: { flexDirection: 'row', alignItems: 'center', backgroundColor: '#FFF', padding: 16, borderRadius: 12, borderWidth: 1, borderColor: '#E5E7EB', marginBottom: 8 },
     activityDot: { width: 10, height: 10, borderRadius: 5, marginRight: 16, marginTop: 4 },
     activityInfo: { flex: 1 },
     activityName: { fontSize: 15, fontWeight: '600', color: '#111827' },
     activityMeta: { fontSize: 13, color: '#6B7280', marginTop: 4 },
+    reprintRowBtn: { width: 40, height: 40, borderRadius: 20, backgroundColor: '#F3F4F6', alignItems: 'center', justifyContent: 'center', marginLeft: 10 },
+    reprintRowBtnDisabled: { backgroundColor: '#F9FAFB', opacity: 0.6 },
     emptyText: { textAlign: 'center', color: '#9CA3AF', fontSize: 14, marginTop: 24 },
     modalOverlay: { flex: 1, backgroundColor: 'rgba(0,0,0,0.45)', justifyContent: 'flex-end' },
     modalCard: { backgroundColor: '#FFF', borderTopLeftRadius: 20, borderTopRightRadius: 20, padding: 20, maxHeight: '80%' },

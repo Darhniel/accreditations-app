@@ -14,8 +14,14 @@ import { useLocalSearchParams, useRouter } from 'expo-router';
 import * as Haptics from 'expo-haptics';
 import NetInfo from '@react-native-community/netinfo';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import type { GuestSummary, OrganizerPassCard, StaffSummary } from '@/types';
+import type {
+    ActivityLog,
+    GuestSummary,
+    OrganizerPassCard,
+    StaffSummary,
+} from '@/types';
 import {
+    getOrganizerActivityLog,
     getOrganizerContextOptions,
     lookupOrganizerGuestByCode,
     lookupOrganizerGuests,
@@ -47,11 +53,17 @@ import { extractOrganizerCode } from '@/services/organizerCommon';
 import { printOrganizerSlip } from '@/services/terminalHardware';
 import {
     defaultGuestCardToken,
+    findTodayAccreditationEvent,
     guestCardTokenForQuery,
     isCardUnavailable,
     markGuestCardAccredited,
     resolveGuestCard,
 } from '@/services/guestMembers';
+import { useTerminalLocation } from '@/hooks/useTerminalLocation';
+import {
+    findStandPointKey,
+    findStandPointOption,
+} from '@/services/terminalStand';
 
 type Resolution =
     | { kind: 'loading' }
@@ -76,6 +88,15 @@ function errorText(error: unknown): string {
     if (error instanceof OrganizerApiError) return error.message;
     if (error instanceof Error) return error.message;
     return 'Something went wrong. Please try again.';
+}
+
+function alreadyAtMessage(event: ActivityLog): string {
+    const where = event.location_name?.trim();
+    const when = event.time?.trim();
+    if (where && when) return `✓ Already accredited at ${where} at ${when}`;
+    if (where) return `✓ Already accredited at ${where}`;
+    if (when) return `✓ Already accredited at ${when}`;
+    return '✓ Already accredited';
 }
 
 export default function VerifyScreen() {
@@ -120,6 +141,11 @@ export default function VerifyScreen() {
         () => Object.entries(profile?.recipe.context_options ?? {}),
         [profile]
     );
+    const standPointKey = useMemo(
+        () => findStandPointKey(profile?.recipe.context_options),
+        [profile]
+    );
+    const { stand, loading: standLoading } = useTerminalLocation();
 
     const mountedRef = useRef(true);
     useEffect(() => {
@@ -130,6 +156,7 @@ export default function VerifyScreen() {
     }, []);
 
     const [isOnline, setIsOnline] = useState(true);
+    const [todayActivity, setTodayActivity] = useState<ActivityLog[]>([]);
     const [resolution, setResolution] = useState<Resolution>({ kind: 'loading' });
     const [selectedGuest, setSelectedGuest] = useState<GuestSummary | null>(null);
     const [selectedCardToken, setSelectedCardToken] = useState<string | null>(null);
@@ -284,24 +311,55 @@ export default function VerifyScreen() {
         }
     };
 
+    const standPointOption = useMemo(() => {
+        if (!standPointKey || !stand) return null;
+        return findStandPointOption(
+            stand,
+            contextOptions[standPointKey] ?? []
+        );
+    }, [contextOptions, stand, standPointKey]);
+
     const missingRequiredContext = useMemo(
         () =>
             contextEntries
-                .filter(
-                    ([key, option]) =>
-                        option.required && !selectedContext[key]
-                )
-                .map(([key, option]) => ({ key, label: option.label })),
-        [contextEntries, selectedContext]
+                .filter(([key, option]) => {
+                    if (!option.required) return false;
+                    if (key === standPointKey) {
+                        return !stand || !standPointOption;
+                    }
+                    return !selectedContext[key];
+                })
+                .map(([key, option]) => ({
+                    key,
+                    label:
+                        key === standPointKey && stand
+                            ? `Point “${stand}”`
+                            : option.label,
+                })),
+        [contextEntries, selectedContext, stand, standPointOption, standPointKey]
     );
 
     const checkInContext = useMemo(() => {
         const values: Record<string, unknown> = {};
         for (const [key, selected] of Object.entries(selectedContext)) {
+            if (key === standPointKey) continue;
             if (selected) values[key] = selected.value;
         }
+        if (standPointKey && standPointOption) {
+            values[standPointKey] = standPointOption.value;
+        }
         return values;
-    }, [selectedContext]);
+    }, [selectedContext, standPointKey, standPointOption]);
+
+    const refreshTodayActivity = useCallback(async () => {
+        if (!isOnline) return;
+        try {
+            const feed = await getOrganizerActivityLog();
+            if (mountedRef.current) setTodayActivity(feed);
+        } catch (error) {
+            console.warn('Could not load today activity:', error);
+        }
+    }, [isOnline]);
 
     const resolve = useCallback(async () => {
         setResolution({ kind: 'loading' });
@@ -331,6 +389,7 @@ export default function VerifyScreen() {
 
         try {
             if (isOnline) {
+                void refreshTodayActivity();
                 if (looksLikeStaff) {
                     const staff = await lookupOrganizerStaff(scannedCode);
                     if (staff) {
@@ -443,7 +502,15 @@ export default function VerifyScreen() {
                 setResolution({ kind: 'error', message: errorText(error) });
             }
         }
-    }, [eventId, isOnline, isSearchQuery, kind, scannedCode, supportsStaff]);
+    }, [
+        eventId,
+        isOnline,
+        isSearchQuery,
+        kind,
+        refreshTodayActivity,
+        scannedCode,
+        supportsStaff,
+    ]);
 
     useEffect(() => {
         const timer = setTimeout(() => void resolve(), 0);
@@ -500,6 +567,30 @@ export default function VerifyScreen() {
                         });
                 if (action === 'checkin' && selectedCard) {
                     checkedCardToken = selectedCard.token;
+                }
+            }
+
+            if (action === 'checkin' && result.status === 'already' && isOnline) {
+                try {
+                    const feed = await getOrganizerActivityLog();
+                    if (mountedRef.current) setTodayActivity(feed);
+                    const targetGuest =
+                        result.guest ?? selectedGuest ?? null;
+                    if (targetGuest) {
+                        const event = findTodayAccreditationEvent(
+                            feed,
+                            targetGuest,
+                            checkedCardToken ?? selectedCardToken
+                        );
+                        if (event) {
+                            result = {
+                                ...result,
+                                message: alreadyAtMessage(event),
+                            };
+                        }
+                    }
+                } catch (error) {
+                    console.warn('Could not resolve already-accredited stand:', error);
                 }
             }
 
@@ -845,6 +936,51 @@ export default function VerifyScreen() {
                 {contextEntries.map(([key, option]) => {
                     const options = contextOptions[key] ?? [];
                     const selected = selectedContext[key] ?? null;
+                    if (key === standPointKey) {
+                        return (
+                            <View key={key} style={styles.contextBlock}>
+                                <Text style={styles.contextLabel}>
+                                    {option.label}
+                                    {option.required ? ' *' : ''}
+                                </Text>
+                                {option.description ? (
+                                    <Text style={styles.contextDescription}>
+                                        {option.description}
+                                    </Text>
+                                ) : null}
+                                {standLoading ||
+                                (stand && contextLoading && options.length === 0) ? (
+                                    <View style={styles.contextLoadingRow}>
+                                        <ActivityIndicator size="small" color="#6B7280" />
+                                        <Text style={styles.contextDescription}>
+                                            Loading terminal stand…
+                                        </Text>
+                                    </View>
+                                ) : !stand ? (
+                                    <Text style={styles.contextError}>
+                                        Choose a terminal stand in Settings before checking in.
+                                    </Text>
+                                ) : standPointOption ? (
+                                    <View style={styles.standLock}>
+                                        <Text style={styles.standLockLabel}>
+                                            Terminal stand
+                                        </Text>
+                                        <Text style={styles.standLockValue}>
+                                            {stand}
+                                        </Text>
+                                        <Text style={styles.contextDescription}>
+                                            Accreditation point: {standPointOption.label}
+                                        </Text>
+                                    </View>
+                                ) : (
+                                    <Text style={styles.contextError}>
+                                        {contextError ??
+                                            `The server has no accreditation point named “${stand}”. Choose another stand in Settings or refresh.`}
+                                    </Text>
+                                )}
+                            </View>
+                        );
+                    }
                     return (
                         <View key={key} style={styles.contextBlock}>
                             <Text style={styles.contextLabel}>
@@ -909,7 +1045,9 @@ export default function VerifyScreen() {
                         </View>
                     );
                 })}
-                {contextError && contextOptions[contextEntries[0][0]]?.length ? (
+                {contextError &&
+                standPointKey === null &&
+                contextOptions[contextEntries[0][0]]?.length ? (
                     <Text style={styles.contextError}>{contextError}</Text>
                 ) : null}
             </View>
@@ -946,6 +1084,11 @@ export default function VerifyScreen() {
         const checkedIn = selectedCard
             ? isCardUnavailable(selectedCard)
             : guest.is_checked_in_today;
+        const alreadyEvent = findTodayAccreditationEvent(
+            todayActivity,
+            guest,
+            selectedCard?.token ?? selectedCardToken
+        );
         const cannotCheckIn = checkedIn || isBusy || needsContext;
 
         return (
@@ -1087,11 +1230,13 @@ export default function VerifyScreen() {
                                 { color: checkedIn ? '#15803D' : '#6B7280' },
                             ]}
                         >
-                            {checkedIn
-                                ? `${isLifetime ? 'Accredited' : 'Checked in'} ${describeTime(guest.accredited_today)}`
-                                : isLifetime
-                                  ? 'Not accredited yet'
-                                  : 'Not checked in today'}
+                            {checkedIn && alreadyEvent
+                                ? alreadyAtMessage(alreadyEvent)
+                                : checkedIn
+                                  ? `${isLifetime ? 'Accredited' : 'Checked in'} ${describeTime(guest.accredited_today)}`
+                                  : isLifetime
+                                    ? 'Not accredited yet'
+                                    : 'Not checked in today'}
                         </Text>
                     </View>
                     {supportsGifts && (
@@ -1117,6 +1262,18 @@ export default function VerifyScreen() {
 
                 {renderContextSelector()}
 
+                {checkedIn && alreadyEvent && !outcome ? (
+                    <View style={[styles.banner, styles.bannerWarning]}>
+                        <Text style={styles.bannerTitle}>Already accredited</Text>
+                        <Text style={styles.bannerText}>
+                            {alreadyAtMessage(alreadyEvent)}
+                        </Text>
+                        <Text style={[styles.bannerText, { marginTop: 4 }]}>
+                            Do not check in again. Redirect the guest.
+                        </Text>
+                    </View>
+                ) : null}
+
                 {renderOutcome()}
                 {errorMessage ? (
                     <View style={[styles.banner, styles.bannerError]}>
@@ -1138,7 +1295,11 @@ export default function VerifyScreen() {
                     ) : (
                         <Text style={styles.primaryBtnText}>
                             {needsContext
-                                ? `Select ${missingRequiredContext[0].label.toLowerCase()} first`
+                                ? missingRequiredContext[0].key === standPointKey
+                                    ? !stand
+                                        ? 'Set terminal stand in Settings'
+                                        : `Point “${stand}” not found on server`
+                                    : `Select ${missingRequiredContext[0].label.toLowerCase()} first`
                                 : checkedIn
                                   ? isLifetime
                                       ? 'Already accredited'
@@ -1627,6 +1788,28 @@ const styles = StyleSheet.create({
     contextDescription: { fontSize: 12, color: '#6B7280', marginTop: 2 },
     contextLoadingRow: { flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: 6 },
     contextError: { fontSize: 12, color: '#B91C1C', marginTop: 6 },
+    standLock: {
+        marginTop: 8,
+        borderRadius: 10,
+        borderWidth: 1,
+        borderColor: '#BBF7D0',
+        backgroundColor: '#F0FDF4',
+        paddingVertical: 10,
+        paddingHorizontal: 12,
+    },
+    standLockLabel: {
+        fontSize: 11,
+        fontWeight: '700',
+        color: '#166534',
+        textTransform: 'uppercase',
+        letterSpacing: 0.4,
+    },
+    standLockValue: {
+        fontSize: 16,
+        fontWeight: '700',
+        color: '#14532D',
+        marginTop: 2,
+    },
     contextOptionsRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 8 },
     contextOption: {
         borderWidth: 1,

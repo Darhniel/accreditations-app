@@ -1565,6 +1565,63 @@ export const getPendingCount = async (eventId?: number): Promise<number> => {
     return result?.count ?? 0;
 };
 
+/**
+ * Local activity rows for check-ins still waiting in the offline queue, so the
+ * terminal can show them under its stand before they reach the server. The
+ * stand cannot change while actions are pending, so the current stand is the
+ * one captured at scan time.
+ */
+export const getLocalQueuedCheckInLog = async (
+    standName: string | null,
+    eventId?: number
+): Promise<ActivityLog[]> => {
+    const pending = (await getPendingActions()).filter(
+        (action) =>
+            action.action_type === 'guest_checkin' &&
+            (eventId === undefined || action.event_id === eventId)
+    );
+    if (pending.length === 0) return [];
+
+    const db = await getDb();
+    const logs: ActivityLog[] = [];
+    for (const action of pending) {
+        let row: GuestRow | null = null;
+        if (action.guest_id !== null && action.guest_id !== undefined) {
+            row = await db.getFirstAsync<GuestRow>(
+                'SELECT * FROM local_guests WHERE id = ? LIMIT 1',
+                action.guest_id
+            );
+        }
+        if (!row) continue;
+
+        const summary = guestRowToSummary(row);
+        const identifier = action.identifier.trim();
+        const needle = identifier.toLowerCase();
+        const cards = [
+            ...(summary.cards ?? []),
+            ...(summary.active_card ? [summary.active_card] : []),
+        ];
+        const card =
+            cards.find(
+                (item) => item.token.trim().toLowerCase() === needle
+            ) ?? null;
+        const bookingCode = summary.unique_code || summary.ticket_number;
+        logs.push({
+            id: -Math.abs(action.id),
+            guest_name: card?.name?.trim() || summary.names,
+            category_name: summary.category_name ?? '',
+            verified_by_name: null,
+            location_name: standName,
+            date: getServerDate(action.timestamp),
+            time: formatServerTime(action.timestamp),
+            is_accredited: true,
+            ...(bookingCode ? { booking_code: bookingCode } : {}),
+            ...(identifier ? { card_used: identifier } : {}),
+        });
+    }
+    return logs;
+};
+
 export const getConflictCount = async (eventId?: number): Promise<number> => {
     const userId = await getScopedUserId();
     if (userId === null) return 0;

@@ -114,6 +114,51 @@ export function applyTodayCheckIns(
     };
 }
 
+/**
+ * Finds today's activity-log row for the scanned guest card. Used to show the
+ * stand and time when a guest was already accredited at another stand.
+ */
+export function findTodayAccreditationEvent(
+    activity: ActivityLog[],
+    guest: GuestSummary,
+    cardToken: string | null | undefined
+): ActivityLog | null {
+    const today = getServerDate();
+    const bookingCode = (
+        guest.unique_code ||
+        guest.ticket_number ||
+        ''
+    )
+        .trim()
+        .toLowerCase();
+    const cards = guest.cards ?? [];
+    const token = (cardToken || defaultGuestCardToken(guest) || bookingCode)
+        .trim()
+        .toLowerCase();
+    const primaryToken = (cards[0]?.token ?? bookingCode).trim().toLowerCase();
+    const isPrimary =
+        Boolean(token) &&
+        (token === primaryToken || token === bookingCode);
+
+    const events = activity.filter(
+        (event) => event.is_accredited && event.date === today
+    );
+    return (
+        events.find((event) => {
+            const cardUsed = (event.card_used ?? '').trim().toLowerCase();
+            const eventBooking = (event.booking_code ?? '')
+                .trim()
+                .toLowerCase();
+            if (token && cardUsed === token) return true;
+            if (!isPrimary) return false;
+            if (!cardUsed && eventBooking && eventBooking === bookingCode) {
+                return true;
+            }
+            return cardUsed === bookingCode;
+        }) ?? null
+    );
+}
+
 export function defaultGuestCardToken(guest: GuestSummary): string | null {
     if (guest.active_card?.token) return guest.active_card.token;
     const cards = guest.cards ?? [];

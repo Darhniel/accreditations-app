@@ -115,6 +115,63 @@ JavaScript side (`src/services/terminalHardware.ts`):
   camera. Camera scanning still works as a fallback on devices without the
   built-in scanner.
 
+## Terminal stand, filtering and reprint
+
+The stand is the organizer's accreditation point. The stand list is loaded
+from the server accreditation points (`GET /api/mobile/accreditation-points/`)
+and cached on the device, so the choices always match the server points. There
+is no roaming option. The choice is saved on the device with `AsyncStorage` and
+exposed by `useTerminalLocation()` (`src/hooks/useTerminalLocation.ts`). If a
+saved stand is not in the server list, the app clears it and asks for a new
+choice.
+
+- **Settings → Terminal stand** saves the stand. If the offline queue has
+  pending actions, the stand cannot change until the queue syncs.
+- The verify screen matches the stand name to the server accreditation point
+  label and locks `accreditation_point_id` to it. The point picker is hidden
+  for that choice. If the server has no point with that name, check-in is
+  blocked with an error.
+- Online check-ins send the stand's point ID through the existing
+  `accreditation_point_id` field. Offline check-ins store the same point ID in
+  `context_json` at scan time, so a later stand change cannot change a queued
+  check-in's stand.
+- The event screen shows only activity rows whose `location_name` matches the
+  saved stand. Pending offline check-ins are shown under the stand until they
+  sync. The search box and QR scanner stay unfiltered so a guest checked in at
+  another stand is still detected.
+- The event screen polls `GET /activity-log/` every 8 seconds when online and
+  in the foreground. Pull-to-refresh still works.
+- Each activity row has a reprint button. It is disabled when offline, when
+  the device has no printer hardware (including iOS), and when the printer
+  status is not ready. Printer status is checked on focus and every 30 seconds
+  and shown as **Printer Ready** or **Printer Offline**.
+- When offline on a terminal, the screen shows: "Terminal offline — reprinting
+  disabled until connection is restored."
+- An already-accredited guest shows "✓ Already accredited at [Stand] at
+  [time]" using today's activity log, and re-accreditation stays blocked.
+
+### Reprint payload
+
+Reprint currently uses a local fallback: the app reads the cached guest (or
+refreshes the guest from the organizer API when online) plus the activity row,
+and builds the same slip fields as an offline slip. The printer does not use
+the logo or photo fields. The day count assumes the cached guest is before the
+check-in, so it can be off by one day if the roster refreshed after the
+guest's check-in.
+
+If the organizer adds an endpoint later, it should return the same `print`
+object as a fresh check-in and stay unauthenticated like the other mobile
+endpoints:
+
+```
+GET {api_base}/slip/?card_used={qr_token}&booking_code={booking_id}
+
+200 OK: { "print": { "guest_name", "accreditation_point_name",
+  "package_type", "package_days", "family_size", "card_used_value",
+  "logo_url", "photo_url", "date_time" } }
+404: guest or card not found
+```
+
 ## On-device validation checklist
 
 Test on the actual QS5501 terminal(s):
@@ -125,15 +182,22 @@ Test on the actual QS5501 terminal(s):
    "Hardware scanner ready — press the scan key".
 4. Press the hardware scan key on a known booking or card QR code. The verify
    screen should open with the scanned code.
-5. Choose an accreditation point, press **Check-In**, and confirm the paper
-   slip prints with the logo, guest name, point, package, family size, card
-   used and date/time.
+5. In **Settings → Terminal stand**, choose the stand and confirm the verify
+   screen shows it and hides the point picker. Press **Check-In** and confirm
+   the slip prints with the guest name, point, package, family size, card used
+   and date/time.
 6. Test one offline check-in: the slip must print at once. Then reconnect and
    confirm the replay does not print a second slip. Check also that a check-in
    queued before this update still prints its slip once on replay.
 7. Test a secondary card code (`<booking>-C2`) and an already-accredited guest
-   (the server's 400 `is_already_accredited` response should show "Already
-   recorded" with no new slip).
+   from another stand: it should show "✓ Already accredited at [Stand] at
+   [time]" and no new slip.
+8. Confirm only the selected stand's check-ins appear in the list. Change the
+   stand in Settings and confirm the list changes at once. With queued actions
+   present, confirm the stand cannot change until the queue syncs.
+9. Tap the printer icon on an activity row with the printer ready: a slip must
+   print and a success notice must show. Turn the printer offline or disconnect
+   the network and confirm the reprint buttons are greyed out.
 
 If the scanner key or printer does nothing, check `adb logcat -s TerminalHardware`
 for serial open (`/dev/ttyMT1`), GPIO and print failure messages. A failed
