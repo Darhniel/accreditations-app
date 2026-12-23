@@ -15,7 +15,10 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as SecureStore from 'expo-secure-store';
 import { API_BASE_URL } from './apiConfig';
 import { organizerSlugForEvent } from './eventOrganizer';
-import { bundledRecipeForSlug } from './organizerRecipes/bundled';
+import {
+    bundledRecipeForSlug,
+    withBundledRecipeDefaults,
+} from './organizerRecipes/bundled';
 import { UnsupportedOrganizerError } from './organizerRecipes/errors';
 import { parseOrganizerRecipe } from './organizerRecipes/schema';
 import type { OrganizerRecipe } from './organizerRecipes/types';
@@ -50,8 +53,9 @@ const isObject = (value: unknown): value is Record<string, unknown> =>
 
 const applyRecipes = (recipes: OrganizerRecipe[]): void => {
     for (const recipe of recipes) {
-        registry.set(recipe.organizer.slug, recipe);
-        registerOrganizerRecipe(recipe);
+        const merged = withBundledRecipeDefaults(recipe);
+        registry.set(merged.organizer.slug, merged);
+        registerOrganizerRecipe(merged);
     }
 };
 
@@ -111,7 +115,8 @@ const readCachedEventRecipe = async (
             `${EVENT_RECIPE_CACHE_PREFIX}${eventId}`
         );
         if (!raw) return null;
-        return parseOrganizerRecipe(JSON.parse(raw));
+        const recipe = parseOrganizerRecipe(JSON.parse(raw));
+        return recipe ? withBundledRecipeDefaults(recipe) : null;
     } catch {
         return null;
     }
@@ -268,8 +273,9 @@ const fetchEventRecipe = async (
 
     const recipe = parseOrganizerRecipe(body);
     if (!recipe) return null;
-    await cacheEventRecipe(eventId, recipe);
-    return recipe;
+    const merged = withBundledRecipeDefaults(recipe);
+    await cacheEventRecipe(eventId, merged);
+    return merged;
 };
 
 // ==========================================
@@ -316,7 +322,7 @@ export const resolveOrganizerRecipeForEvent = async (
     }
 
     const registered = getRegisteredRecipe(slug);
-    if (registered) return registered;
+    if (registered) return withBundledRecipeDefaults(registered);
 
     const bundled = bundledRecipeForSlug(slug);
     if (bundled) return bundled;

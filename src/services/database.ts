@@ -2,7 +2,9 @@ import * as SQLite from 'expo-sqlite';
 import { Platform } from 'react-native';
 import {
     ActivityLog,
+    CheckInReportRow,
     GuestSummary,
+    MealName,
     OrganizerPassCard,
     PendingAction,
     PendingActionType,
@@ -24,8 +26,10 @@ import {
 import type { GuestLookupField } from './organizerCommon';
 import {
     findTodayAccreditationEventAtStand,
+    findTodayAccreditationEventForMeal,
     recipeScopesCheckInsByStand,
 } from './guestMembers';
+import { isMealName, isMealTrackingStand, normalizeMealDisplay } from './meals';
 
 const dbInstances = new Map<OrganizerProfileKey, SQLite.SQLiteDatabase>();
 const initPromises = new Map<
@@ -301,6 +305,42 @@ const migrateCheckInsToV8 = async (
     `);
 };
 
+/**
+ * v9: local meal tracking and report event binding. Existing rows keep NULL
+ * meal (reported as Unspecified) and NULL event_id (treated as the active
+ * event), so pre-v9 check-ins remain visible without inventing meal data.
+ */
+const migrateCheckInsToV9 = async (
+    db: SQLite.SQLiteDatabase
+): Promise<void> => {
+    const pendingColumns = await db.getAllAsync<{ name: string }>(
+        'PRAGMA table_info(pending_actions);'
+    );
+    if (!pendingColumns.some((column) => column.name === 'meal')) {
+        await db.execAsync(
+            'ALTER TABLE pending_actions ADD COLUMN meal TEXT;'
+        );
+    }
+
+    const checkInColumns = await db.getAllAsync<{ name: string }>(
+        'PRAGMA table_info(local_checkins);'
+    );
+    const hasCheckIn = (name: string) =>
+        checkInColumns.some((column) => column.name === name);
+    if (!hasCheckIn('meal')) {
+        await db.execAsync('ALTER TABLE local_checkins ADD COLUMN meal TEXT;');
+    }
+    if (!hasCheckIn('event_id')) {
+        await db.execAsync(
+            'ALTER TABLE local_checkins ADD COLUMN event_id INTEGER;'
+        );
+    }
+    await db.execAsync(`
+        CREATE INDEX IF NOT EXISTS idx_local_checkins_event
+          ON local_checkins(event_id, date);
+    `);
+};
+
 const openAndMigrate = async (
     profile: OrganizerProfile
 ): Promise<SQLite.SQLiteDatabase> => {
@@ -378,7 +418,8 @@ const openAndMigrate = async (
       recipe_version TEXT,
       lookup_field TEXT,
       context_json TEXT,
-      slip_printed INTEGER DEFAULT 0
+      slip_printed INTEGER DEFAULT 0,
+      meal TEXT
     );
 
     CREATE INDEX IF NOT EXISTS idx_guests_ticket ON local_guests(unique_code);
@@ -395,7 +436,8 @@ const openAndMigrate = async (
     await migratePendingActionsToV6(db);
     await migratePendingActionsToV7(db);
     await migrateCheckInsToV8(db);
-    await db.execAsync('PRAGMA user_version = 8;');
+    await migrateCheckInsToV9(db);
+    await db.execAsync('PRAGMA user_version = 9;');
 
     return db;
 };
@@ -1359,6 +1401,7 @@ const insertPendingAction = async (
         lookupField?: GuestLookupField | null;
         context?: Record<string, unknown> | null;
         slipPrinted?: boolean;
+        meal?: MealName | null;
     }
 ): Promise<number> => {
     const userId = await getCurrentUserId();
@@ -1370,8 +1413,8 @@ const insertPendingAction = async (
          (action_type, identifier, guest_id, staff_id, event_id, location_id,
           user_id, staff_name, timestamp, client_uuid, sync_status, attempts,
           organizer_id, recipe_version, lookup_field, context_json,
-          slip_printed)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?, ?, ?)`,
+          slip_printed, meal)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?, ?, ?, ?)`,
         action.actionType,
         action.identifier,
         action.guestId ?? null,
@@ -1386,7 +1429,8 @@ const insertPendingAction = async (
         recipeVersionLabel(profile.recipe),
         action.lookupField ?? null,
         hasContext ? JSON.stringify(action.context) : null,
-        action.slipPrinted ? 1 : 0
+        action.slipPrinted ? 1 : 0,
+        action.meal ?? null
     );
     const inserted = await transaction.getFirstAsync<{ id: number }>(
         'SELECT last_insert_rowid() AS id'
@@ -1403,6 +1447,8 @@ export interface QueueCheckInOptions {
     slipPrinted?: boolean;
     /** Terminal stand selected for this check-in (accreditation point label). */
     stand?: string | null;
+    /** Meal selected for a meal-service stand check-in. */
+    meal?: MealName | null;
 }
 
 interface LocalCheckInRow {
@@ -1414,6 +1460,8 @@ interface LocalCheckInRow {
     booking_code: string | null;
     date: string;
     time: string | null;
+    meal: string | null;
+    event_id: number | null;
     created_at: number;
 }
 
@@ -1429,28 +1477,35 @@ const localCheckInRowToActivity = (row: LocalCheckInRow): ActivityLog => ({
     date: row.date,
     time: row.time ?? '',
     is_accredited: true,
+    meal: normalizeMealDisplay(row.meal),
     ...(row.booking_code ? { booking_code: row.booking_code } : {}),
     ...(row.card_used ? { card_used: row.card_used } : {}),
 });
 
-/** Records an online check-in at a stand for per-location status display. */
+/** Records a check-in at a stand for per-location status and local reports. */
 export const recordLocalCheckIn = async (input: {
     cardUsed?: string | null;
     bookingCode?: string | null;
     locationName: string;
     date?: string;
     time?: string;
+    eventId?: number | null;
+    meal?: MealName | null;
 }): Promise<void> => {
     if (!recipeScopesCheckInsByStand()) return;
     const locationName = input.locationName.trim();
     if (!locationName) return;
     const now = Date.now();
+    const meal =
+        input.meal && isMealName(input.meal) && isMealTrackingStand(locationName)
+            ? input.meal
+            : null;
     await withDatabaseTransaction(async (transaction) => {
         await transaction.runAsync(
             `INSERT INTO local_checkins
              (pending_action_id, stand_key, stand_label, card_used,
-              booking_code, date, time, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+              booking_code, date, time, meal, event_id, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
             null,
             normalizeStandKey(locationName),
             locationName,
@@ -1458,6 +1513,8 @@ export const recordLocalCheckIn = async (input: {
             input.bookingCode?.trim() || null,
             input.date ?? getServerDate(now),
             input.time ?? formatServerTime(now),
+            meal,
+            input.eventId ?? null,
             now
         );
     });
@@ -1465,15 +1522,25 @@ export const recordLocalCheckIn = async (input: {
 
 /** Today's locally recorded stand check-ins for the active organizer. */
 export const getLocalCheckIns = async (
-    date: string = getServerDate()
+    date: string = getServerDate(),
+    eventId?: number | null
 ): Promise<ActivityLog[]> => {
     const db = await getDb();
-    const rows = await db.getAllAsync<LocalCheckInRow>(
-        `SELECT * FROM local_checkins
-         WHERE date = ?
-         ORDER BY created_at DESC, id DESC`,
-        date
-    );
+    const rows =
+        typeof eventId === 'number'
+            ? await db.getAllAsync<LocalCheckInRow>(
+                `SELECT * FROM local_checkins
+                 WHERE date = ? AND (event_id = ? OR event_id IS NULL)
+                 ORDER BY created_at DESC, id DESC`,
+                date,
+                eventId
+            )
+            : await db.getAllAsync<LocalCheckInRow>(
+                `SELECT * FROM local_checkins
+                 WHERE date = ?
+                 ORDER BY created_at DESC, id DESC`,
+                date
+            );
     return rows.map(localCheckInRowToActivity);
 };
 
@@ -1498,6 +1565,14 @@ export const queueCachedCheckIn = async (
         const standLabel = options.stand?.trim() || null;
         const standScoped = Boolean(standLabel) && recipeScopesCheckInsByStand();
         const standKey = standLabel ? normalizeStandKey(standLabel) : null;
+        // Meals are only recorded at the recipe's configured meal stand.
+        const meal =
+            options.meal &&
+            isMealName(options.meal) &&
+            standLabel &&
+            isMealTrackingStand(standLabel)
+                ? options.meal
+                : null;
         const storedIdentifier =
             cardToken ??
             (options.lookupField === 'guest_id'
@@ -1505,21 +1580,33 @@ export const queueCachedCheckIn = async (
                 : identifier.trim());
         const alreadyMessage =
             standScoped && standLabel
-                ? `This guest is already checked in at ${standLabel} or has a pending offline check-in there.`
+                ? meal
+                    ? `This guest is already checked in for ${meal} at ${standLabel} or has a pending offline check-in there.`
+                    : `This guest is already checked in at ${standLabel} or has a pending offline check-in there.`
                 : 'This guest is already checked in or has a pending offline check-in.';
 
         if (standScoped && standLabel && standKey) {
             const todayRows = await transaction.getAllAsync<LocalCheckInRow>(
-                'SELECT * FROM local_checkins WHERE date = ?',
-                getServerDate(now)
+                `SELECT * FROM local_checkins
+                 WHERE date = ? AND (event_id = ? OR event_id IS NULL)`,
+                getServerDate(now),
+                eventId
             );
             const activity = todayRows.map(localCheckInRowToActivity);
-            const atStand = findTodayAccreditationEventAtStand(
-                activity,
-                guestSummary,
-                cardToken ?? storedIdentifier,
-                standLabel
-            );
+            const atStand = meal
+                ? findTodayAccreditationEventForMeal(
+                      activity,
+                      guestSummary,
+                      cardToken ?? storedIdentifier,
+                      standLabel,
+                      meal
+                  )
+                : findTodayAccreditationEventAtStand(
+                      activity,
+                      guestSummary,
+                      cardToken ?? storedIdentifier,
+                      standLabel
+                  );
             if (atStand) throw new Error(alreadyMessage);
         } else if (cardToken) {
             if (card?.is_accredited) throw new Error(alreadyMessage);
@@ -1542,13 +1629,14 @@ export const queueCachedCheckIn = async (
             lookupField: options.lookupField ?? 'unique_code',
             context: options.context ?? null,
             slipPrinted: options.slipPrinted,
+            meal,
         });
         if (standScoped && standLabel && standKey) {
             await transaction.runAsync(
                 `INSERT INTO local_checkins
                  (pending_action_id, stand_key, stand_label, card_used,
-                  booking_code, date, time, created_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+                  booking_code, date, time, meal, event_id, created_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
                 pendingId,
                 standKey,
                 standLabel,
@@ -1556,6 +1644,8 @@ export const queueCachedCheckIn = async (
                 guest.unique_code || guest.ticket_number || storedIdentifier,
                 getServerDate(now),
                 formatServerTime(now),
+                meal,
+                eventId,
                 now
             );
         }
@@ -1801,11 +1891,48 @@ export const getLocalQueuedCheckInLog = async (
             date: getServerDate(action.timestamp),
             time: formatServerTime(action.timestamp),
             is_accredited: true,
+            meal: normalizeMealDisplay(action.meal),
             ...(bookingCode ? { booking_code: bookingCode } : {}),
             ...(identifier ? { card_used: identifier } : {}),
         });
     }
     return logs;
+};
+
+/**
+ * True when this device already recorded a check-in for the same card and meal
+ * at the stand. Used by online check-ins, where the organizer API has no meal
+ * field and therefore cannot reject a same-meal repeat itself.
+ */
+export const hasLocalMealCheckIn = async (input: {
+    eventId: number;
+    stand: string;
+    meal: MealName;
+    cardUsed: string;
+}): Promise<boolean> => {
+    const needle = input.cardUsed.trim().toLowerCase();
+    if (!needle) return false;
+    const db = await getDb();
+    const rows = await db.getAllAsync<LocalCheckInRow>(
+        `SELECT lc.* FROM local_checkins lc
+         LEFT JOIN pending_actions pa ON pa.id = lc.pending_action_id
+         WHERE lc.date = ?
+           AND lc.stand_key = ?
+           AND lc.meal = ?
+           AND (lc.event_id = ? OR lc.event_id IS NULL)
+           AND (pa.sync_status IS NULL OR pa.sync_status <> 'conflict')`,
+        getServerDate(),
+        normalizeStandKey(input.stand),
+        input.meal,
+        input.eventId
+    );
+    return rows.some((row) => {
+        const card = (row.card_used ?? '').trim().toLowerCase();
+        // Each family member card is independent; the shared booking code is
+        // only a fallback for legacy rows that did not capture a card token.
+        if (card) return card === needle;
+        return (row.booking_code ?? '').trim().toLowerCase() === needle;
+    });
 };
 
 export const getConflictCount = async (eventId?: number): Promise<number> => {
@@ -1964,6 +2091,227 @@ export const retryConflicts = async (eventId?: number): Promise<void> => {
             );
         }
     });
+};
+
+// ==========================================
+// LOCAL CHECK-IN REPORT
+// ==========================================
+
+interface ReportCheckInQueryRow extends LocalCheckInRow {
+    pending_guest_id: number | null;
+    pending_identifier: string | null;
+    pending_status: string | null;
+}
+
+const findReportGuest = async (
+    db: SQLite.SQLiteDatabase,
+    guestId: number | null | undefined,
+    codes: readonly (string | null | undefined)[]
+): Promise<GuestRow | null> => {
+    if (typeof guestId === 'number') {
+        const byId = await db.getFirstAsync<GuestRow>(
+            'SELECT * FROM local_guests WHERE id = ? LIMIT 1',
+            guestId
+        );
+        if (byId) return byId;
+    }
+    for (const raw of codes) {
+        const code = raw?.trim();
+        if (!code) continue;
+        const exact = await db.getFirstAsync<GuestRow>(
+            `SELECT * FROM local_guests
+             WHERE unique_code = ? COLLATE NOCASE
+                OR ticket_number = ? COLLATE NOCASE
+             LIMIT 1`,
+            code,
+            code
+        );
+        if (exact) return exact;
+    }
+    for (const raw of codes) {
+        const code = raw?.trim();
+        if (!code) continue;
+        const escaped = code.replace(/[\\%_]/g, '\\$&');
+        const like = `%${escaped}%`;
+        const byCard = await db.getFirstAsync<GuestRow>(
+            `SELECT * FROM local_guests
+             WHERE cards_json LIKE ? ESCAPE '\\'
+                OR active_card_json LIKE ? ESCAPE '\\'
+             LIMIT 1`,
+            like,
+            like
+        );
+        if (byCard) return byCard;
+    }
+    return null;
+};
+
+const reportGuestDetails = (
+    guest: GuestRow | null,
+    cardToken: string | null | undefined
+): { guestName: string; bookingCode: string } | null => {
+    if (!guest) return null;
+    const summary = guestRowToSummary(guest);
+    const cards = [
+        ...(summary.cards ?? []),
+        ...(summary.active_card ? [summary.active_card] : []),
+    ];
+    const needle = (cardToken ?? '').trim().toLowerCase();
+    const card = needle
+        ? cards.find((item) => item.token.trim().toLowerCase() === needle)
+        : null;
+    return {
+        guestName: card?.name?.trim() || summary.names,
+        bookingCode: summary.unique_code || summary.ticket_number,
+    };
+};
+
+const resolveContextStandLabel = async (
+    db: SQLite.SQLiteDatabase,
+    contextJson: string | null | undefined
+): Promise<string> => {
+    if (!contextJson) return '';
+    let context: Record<string, unknown>;
+    try {
+        const parsed: unknown = JSON.parse(contextJson);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            return '';
+        }
+        context = parsed as Record<string, unknown>;
+    } catch {
+        return '';
+    }
+    for (const [key, value] of Object.entries(context)) {
+        if (value === null || value === undefined) continue;
+        const row = await db.getFirstAsync<{ options_json: string }>(
+            'SELECT options_json FROM context_options WHERE key = ? LIMIT 1',
+            key
+        );
+        if (!row) continue;
+        try {
+            const options: unknown = JSON.parse(row.options_json);
+            if (!Array.isArray(options)) continue;
+            const match = options.find(
+                (option) =>
+                    option &&
+                    typeof option === 'object' &&
+                    String((option as { value?: unknown }).value) ===
+                        String(value)
+            ) as { label?: unknown } | undefined;
+            if (typeof match?.label === 'string' && match.label.trim()) {
+                return match.label.trim();
+            }
+        } catch {
+            // Ignore malformed cached options and keep looking.
+        }
+    }
+    return '';
+};
+
+/**
+ * Detailed local check-in rows for the active event and a date range. Includes
+ * queued offline check-ins still pending and excludes records whose sync was
+ * rejected as a conflict. Legacy rows keep Unspecified meal and NULL event_id
+ * (treated as the active event).
+ */
+export const getLocalReportCheckIns = async (options: {
+    eventId?: number | null;
+    startDate: string;
+    endDate: string;
+}): Promise<CheckInReportRow[]> => {
+    const db = await getDb();
+    const params: SQLite.SQLiteBindValue[] = [
+        options.startDate,
+        options.endDate,
+    ];
+    let eventClause = '';
+    if (typeof options.eventId === 'number') {
+        eventClause = ' AND (lc.event_id = ? OR lc.event_id IS NULL)';
+        params.push(options.eventId);
+    }
+    const rows = await db.getAllAsync<ReportCheckInQueryRow>(
+        `SELECT lc.*, pa.guest_id AS pending_guest_id,
+                pa.identifier AS pending_identifier,
+                pa.sync_status AS pending_status
+         FROM local_checkins lc
+         LEFT JOIN pending_actions pa ON pa.id = lc.pending_action_id
+         WHERE lc.date >= ? AND lc.date <= ?
+           ${eventClause}
+           AND (pa.sync_status IS NULL OR pa.sync_status <> 'conflict')
+         ORDER BY lc.date ASC, lc.created_at ASC, lc.id ASC`,
+        ...params
+    );
+
+    const result: CheckInReportRow[] = [];
+    for (const row of rows) {
+        const guest = await findReportGuest(db, row.pending_guest_id, [
+            row.booking_code,
+            row.pending_identifier,
+            row.card_used,
+        ]);
+        const details = reportGuestDetails(
+            guest,
+            row.card_used ?? row.pending_identifier
+        );
+        result.push({
+            date: row.date,
+            meal: normalizeMealDisplay(row.meal),
+            guest_name:
+                details?.guestName ||
+                row.booking_code ||
+                row.card_used ||
+                'Unknown Guest',
+            booking_code:
+                details?.bookingCode ||
+                row.booking_code ||
+                row.card_used ||
+                '',
+            stand_label: row.stand_label,
+            time: row.time ?? '',
+        });
+    }
+
+    // Pre-v8 queued check-ins have no local_checkins row yet. Keep them
+    // reportable while pending, without counting the same action twice.
+    const pendingParams: SQLite.SQLiteBindValue[] = [];
+    let pendingEventClause = '';
+    if (typeof options.eventId === 'number') {
+        pendingEventClause = ' AND pa.event_id = ?';
+        pendingParams.push(options.eventId);
+    }
+    const pendingRows = await db.getAllAsync<PendingAction>(
+        `SELECT pa.* FROM pending_actions pa
+         WHERE pa.action_type = 'guest_checkin'
+           AND pa.sync_status = 'pending'
+           ${pendingEventClause}
+           AND NOT EXISTS (
+             SELECT 1 FROM local_checkins lc
+             WHERE lc.pending_action_id = pa.id
+           )
+         ORDER BY pa.timestamp ASC`,
+        ...pendingParams
+    );
+    for (const action of pendingRows) {
+        const date = getServerDate(action.timestamp);
+        if (date < options.startDate || date > options.endDate) continue;
+        const guest = await findReportGuest(db, action.guest_id, [
+            action.identifier,
+        ]);
+        const details = reportGuestDetails(guest, action.identifier);
+        result.push({
+            date,
+            meal: 'Unspecified',
+            guest_name: details?.guestName || action.identifier,
+            booking_code: details?.bookingCode || action.identifier,
+            stand_label: await resolveContextStandLabel(
+                db,
+                action.context_json
+            ),
+            time: formatServerTime(action.timestamp),
+        });
+    }
+
+    return result.sort((left, right) => left.date.localeCompare(right.date));
 };
 
 /**

@@ -8,6 +8,8 @@
  * Schema v2 is additive: every v1 recipe stays valid and receives v1 defaults.
  */
 
+import type { MealName } from '@/types';
+
 /** New recipes are written as v2; the app still accepts v1 recipes. */
 export const RECIPE_SCHEMA_VERSION = 2;
 export const SUPPORTED_RECIPE_SCHEMA_VERSIONS = [1, 2] as const;
@@ -209,6 +211,21 @@ export interface RecipeTime {
     date_format: RecipeDateFormat;
 }
 
+export interface RecipeMealPeriod {
+    meal: MealName;
+    /** 24-hour local start time, `HH:MM`. */
+    start: string;
+    /** 24-hour local end time, `HH:MM`; the window does not cross midnight. */
+    end: string;
+}
+
+/** Optional local meal tracking for one food-service stand. */
+export interface RecipeMeals {
+    /** Accreditation point / terminal stand where meals are served. */
+    stand: string;
+    periods: RecipeMealPeriod[];
+}
+
 export interface OrganizerRecipe {
     schema_version: number;
     /** Opaque version string from the backend; logged with queued replays. */
@@ -239,6 +256,8 @@ export interface OrganizerRecipe {
     mapping?: RecipeMapping | null;
     /** Optional v2 activity feed endpoint; falls back to roster-derived events. */
     activity?: RecipeActivity | null;
+    /** Optional local meal tracking (never sent to the organizer API). */
+    meals?: RecipeMeals | null;
     code: RecipeCode;
     endpoints: RecipeEndpoints;
     responses: RecipeResponses;

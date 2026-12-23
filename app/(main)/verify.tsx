@@ -16,6 +16,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import type {
     ActivityLog,
     GuestSummary,
+    MealName,
     OrganizerPassCard,
     StaffSummary,
 } from '@/types';
@@ -56,6 +57,7 @@ import {
     defaultGuestCardToken,
     findTodayAccreditationEvent,
     findTodayAccreditationEventAtStand,
+    findTodayAccreditationEventForMeal,
     findTodayAccreditationEventsElsewhere,
     guestCardTokenForQuery,
     isCardAccreditedToday,
@@ -64,6 +66,11 @@ import {
     recipeScopesCheckInsByStand,
     resolveGuestCard,
 } from '@/services/guestMembers';
+import {
+    MEAL_NAMES,
+    defaultMealForTime,
+    recipeMealsForStand,
+} from '@/services/meals';
 import { useTerminalLocation } from '@/hooks/useTerminalLocation';
 import {
     findStandPointKey,
@@ -193,6 +200,32 @@ export default function VerifyScreen() {
         [profile]
     );
     const { stand, loading: standLoading } = useTerminalLocation();
+    const mealConfig = useMemo(
+        () =>
+            profile && stand
+                ? recipeMealsForStand(profile.recipe, stand)
+                : null,
+        [profile, stand]
+    );
+    const mealTrackingActive = Boolean(mealConfig);
+    const mealOptions = useMemo(
+        () => mealConfig?.periods.map((period) => period.meal) ?? [],
+        [mealConfig]
+    );
+    const [selectedMeal, setSelectedMeal] = useState<MealName | null>(null);
+    // Default from Africa/Lagos time once the meal stand is known. Staff can
+    // tap another meal at any time; an explicit choice is kept while valid.
+    useEffect(() => {
+        if (!mealTrackingActive || !profile) return;
+        if (selectedMeal && mealOptions.includes(selectedMeal)) return;
+        const timer = setTimeout(() => {
+            const autoMeal = defaultMealForTime(Date.now(), profile.recipe);
+            setSelectedMeal((current) =>
+                current && mealOptions.includes(current) ? current : autoMeal
+            );
+        }, 0);
+        return () => clearTimeout(timer);
+    }, [mealOptions, mealTrackingActive, profile, selectedMeal]);
 
     const mountedRef = useRef(true);
     useEffect(() => {
@@ -417,12 +450,12 @@ export default function VerifyScreen() {
 
     const refreshLocalCheckIns = useCallback(async () => {
         try {
-            const rows = await getLocalCheckIns();
+            const rows = await getLocalCheckIns(undefined, eventId);
             if (mountedRef.current) setLocalCheckIns(rows);
         } catch (error) {
             console.warn('Could not load local stand check-ins:', error);
         }
-    }, []);
+    }, [eventId]);
 
     const resolve = useCallback(async () => {
         setResolution({ kind: 'loading' });
@@ -684,6 +717,9 @@ export default function VerifyScreen() {
                                 standScopedByRecipe && stand
                                     ? stand
                                     : undefined,
+                            ...(mealTrackingActive && selectedMeal
+                                ? { meal: selectedMeal }
+                                : {}),
                         })
                         : await performGiftCollection({
                             guestId: guest.id,
@@ -1067,6 +1103,55 @@ export default function VerifyScreen() {
         );
     };
 
+    const renderMealSelector = () => {
+        if (!mealTrackingActive || !mealConfig) return null;
+        return (
+            <View style={styles.contextCard}>
+                <View style={styles.contextBlock}>
+                    <Text style={styles.contextLabel}>Meal</Text>
+                    <Text style={styles.contextDescription}>
+                        Meals are served at {mealConfig.stand}. Selected
+                        automatically from the time; tap another meal to
+                        change it.
+                    </Text>
+                    <View style={styles.contextOptionsRow}>
+                        {MEAL_NAMES.map((meal) => {
+                            const active = selectedMeal === meal;
+                            return (
+                                <TouchableOpacity
+                                    key={meal}
+                                    style={[
+                                        styles.contextOption,
+                                        active
+                                            ? styles.contextOptionActive
+                                            : null,
+                                    ]}
+                                    disabled={busy !== null}
+                                    onPress={() => {
+                                        setSelectedMeal(meal);
+                                        setOutcome(null);
+                                        setErrorMessage(null);
+                                    }}
+                                >
+                                    <Text
+                                        style={[
+                                            styles.contextOptionText,
+                                            active
+                                                ? styles.contextOptionTextActive
+                                                : null,
+                                        ]}
+                                    >
+                                        {meal}
+                                    </Text>
+                                </TouchableOpacity>
+                            );
+                        })}
+                    </View>
+                </View>
+            </View>
+        );
+    };
+
     const renderContextSelector = () => {
         if (contextEntries.length === 0) return null;
         return (
@@ -1228,13 +1313,24 @@ export default function VerifyScreen() {
         const cardUnavailable = selectedCard
             ? isCardUnavailable(selectedCard)
             : guest.is_checked_in_today && !repeatSameDay;
+        const mealSelected = mealTrackingActive ? selectedMeal : null;
         const atStandEvent = standScoped
-            ? findTodayAccreditationEventAtStand(
-                  combinedActivity,
-                  guest,
-                  checkInToken,
-                  activeStand
-              )
+            ? mealTrackingActive
+                ? mealSelected
+                    ? findTodayAccreditationEventForMeal(
+                          combinedActivity,
+                          guest,
+                          checkInToken,
+                          activeStand,
+                          mealSelected
+                      )
+                    : null
+                : findTodayAccreditationEventAtStand(
+                      combinedActivity,
+                      guest,
+                      checkInToken,
+                      activeStand
+                  )
             : null;
         const elsewhereEvents = standScoped
             ? findTodayAccreditationEventsElsewhere(
@@ -1260,11 +1356,19 @@ export default function VerifyScreen() {
         // accredited again at this stand. Only a card that is unavailable for
         // another reason (for example no days left on a previous date) blocks.
         const checkedIn = standScoped
-            ? checkedInAtStand ||
-              (cardUnavailable && !checkedInTodayAnywhere)
+            ? mealTrackingActive
+                ? Boolean(mealSelected && checkedInAtStand) ||
+                  (cardUnavailable && !checkedInTodayAnywhere)
+                : checkedInAtStand ||
+                  (cardUnavailable && !checkedInTodayAnywhere)
             : cardUnavailable;
-        const showCheckedState = checkedInTodayAnywhere;
-        const cannotCheckIn = checkedIn || isBusy || needsContext;
+        const needsMeal = mealTrackingActive && !mealSelected;
+        const showCheckedState = mealTrackingActive
+            ? mealSelected
+                ? checkedInAtStand
+                : checkedInTodayAnywhere
+            : checkedInTodayAnywhere;
+        const cannotCheckIn = checkedIn || isBusy || needsContext || needsMeal;
 
         return (
             <View style={styles.card}>
@@ -1345,12 +1449,22 @@ export default function VerifyScreen() {
                                 selectedCard?.token === card.token;
                             const unavailable = isCardUnavailable(card);
                             const cardAtStandEvent = standScoped
-                                ? findTodayAccreditationEventAtStand(
-                                      combinedActivity,
-                                      guest,
-                                      card.token,
-                                      activeStand
-                                  )
+                                ? mealTrackingActive
+                                    ? selectedMeal
+                                        ? findTodayAccreditationEventForMeal(
+                                              combinedActivity,
+                                              guest,
+                                              card.token,
+                                              activeStand,
+                                              selectedMeal
+                                          )
+                                        : null
+                                    : findTodayAccreditationEventAtStand(
+                                          combinedActivity,
+                                          guest,
+                                          card.token,
+                                          activeStand
+                                      )
                                 : null;
                             const cardElsewhereEvents = standScoped
                                 ? findTodayAccreditationEventsElsewhere(
@@ -1370,7 +1484,9 @@ export default function VerifyScreen() {
                                 : unavailable;
                             const cardState = standScoped
                                 ? cardAtStandEvent
-                                    ? 'Checked in here'
+                                    ? mealTrackingActive && selectedMeal
+                                        ? `Checked in for ${selectedMeal}`
+                                        : 'Checked in here'
                                     : unavailable && !cardCheckedToday
                                       ? 'Accredited / unavailable'
                                       : cardElsewhereEvents.length > 0
@@ -1442,21 +1558,27 @@ export default function VerifyScreen() {
                             ]}
                         >
                             {standScoped
-                                ? checkedInAtStand && atStandEvent
-                                    ? alreadyAtStandMessage(
-                                          atStandEvent,
-                                          activeStand,
-                                          isLifetime
-                                      )
-                                    : elsewhereEvents.length > 0
-                                      ? `Checked in at ${describeEarlierStands(elsewhereEvents)}`
-                                      : checkedInToday
-                                        ? isLifetime
-                                            ? 'Accredited today (stand not recorded)'
-                                            : 'Checked in today (stand not recorded)'
-                                        : isLifetime
-                                          ? `Not accredited at ${activeStand} yet`
-                                          : `Not checked in at ${activeStand} yet`
+                                ? mealTrackingActive
+                                    ? mealSelected
+                                        ? checkedInAtStand
+                                            ? `Checked in for ${mealSelected} at ${activeStand}`
+                                            : `Not checked in for ${mealSelected} at ${activeStand} yet`
+                                        : 'Select a meal to check in'
+                                    : checkedInAtStand && atStandEvent
+                                      ? alreadyAtStandMessage(
+                                            atStandEvent,
+                                            activeStand,
+                                            isLifetime
+                                        )
+                                      : elsewhereEvents.length > 0
+                                        ? `Checked in at ${describeEarlierStands(elsewhereEvents)}`
+                                        : checkedInToday
+                                          ? isLifetime
+                                              ? 'Accredited today (stand not recorded)'
+                                              : 'Checked in today (stand not recorded)'
+                                          : isLifetime
+                                            ? `Not accredited at ${activeStand} yet`
+                                            : `Not checked in at ${activeStand} yet`
                                 : checkedInToday && alreadyEvent
                                   ? alreadyAtMessage(alreadyEvent)
                                   : checkedInToday
@@ -1487,6 +1609,7 @@ export default function VerifyScreen() {
                     )}
                 </View>
 
+                {renderMealSelector()}
                 {renderContextSelector()}
 
                 {!outcome &&
@@ -1532,17 +1655,23 @@ export default function VerifyScreen() {
                                         ? 'Set terminal stand in Settings'
                                         : `Point “${stand}” not found on server`
                                     : `Select ${missingRequiredContext[0].label.toLowerCase()} first`
-                                : checkedIn
-                                  ? standScoped && checkedInAtStand
-                                      ? isLifetime
-                                          ? 'Already accredited at this stand'
-                                          : 'Already checked in at this stand'
-                                      : isLifetime
-                                        ? 'Already accredited'
-                                        : 'Already checked in'
-                                  : isLifetime
-                                    ? 'Accredit Guest'
-                                    : 'Check-In'}
+                                : needsMeal
+                                  ? 'Select a meal'
+                                  : checkedIn
+                                    ? mealTrackingActive &&
+                                      selectedMeal &&
+                                      checkedInAtStand
+                                        ? `Checked in for ${selectedMeal}`
+                                        : standScoped && checkedInAtStand
+                                          ? isLifetime
+                                              ? 'Already accredited at this stand'
+                                              : 'Already checked in at this stand'
+                                          : isLifetime
+                                            ? 'Already accredited'
+                                            : 'Already checked in'
+                                    : isLifetime
+                                      ? 'Accredit Guest'
+                                      : 'Check-In'}
                         </Text>
                     )}
                 </TouchableOpacity>

@@ -69,8 +69,15 @@ import {
 import { useTerminalLocation } from '@/hooks/useTerminalLocation';
 import { buildReprintSlipPayload } from '@/services/reprintPayload';
 import { normalizeStandLabel } from '@/services/terminalStand';
-import { isServerToday } from '@/services/serverTime';
+import { getServerDate, isServerToday } from '@/services/serverTime';
 import { downloadGuestPhotos } from '@/services/guestPhotoFiles';
+import {
+    exportCheckInReportCsv,
+    getCheckInReportRows,
+    validateCheckInReportDates,
+    type CheckInReportMealFilter,
+} from '@/services/checkInReport';
+import { MEAL_DISPLAY_NAMES } from '@/services/meals';
 
 const ROSTER_TTL_MS = 5 * 60 * 1000;
 
@@ -192,6 +199,17 @@ export default function CheckInScreen() {
         message: string;
     } | null>(null);
     const [reprintingKey, setReprintingKey] = useState<string | null>(null);
+    const [showReport, setShowReport] = useState(false);
+    const [reportStart, setReportStart] = useState(() => getServerDate());
+    const [reportEnd, setReportEnd] = useState(() => getServerDate());
+    const [reportMeal, setReportMeal] =
+        useState<CheckInReportMealFilter>('All');
+    const [reportRowCount, setReportRowCount] = useState<number | null>(null);
+    const [reportExporting, setReportExporting] = useState(false);
+    const [reportNotice, setReportNotice] = useState<{
+        tone: 'success' | 'error';
+        message: string;
+    } | null>(null);
     const reprintNoticeTimer = useRef<ReturnType<typeof setTimeout> | null>(
         null
     );
@@ -339,7 +357,7 @@ export default function CheckInScreen() {
                 getCachedGuestCount(),
                 getCachedStaffCount(),
                 getLocalActivityLog(),
-                getLocalCheckIns(),
+                getLocalCheckIns(undefined, eventId),
             ]);
         if (mountedRef.current) {
             setCachedGuestCount(guestCount);
@@ -348,7 +366,7 @@ export default function CheckInScreen() {
             if (log.length > 0) setActivityLog(log);
         }
         return { guestCount, staffCount };
-    }, []);
+    }, [eventId]);
 
     /**
      * The roster is global (the organizer API has no event id), so this is
@@ -799,6 +817,66 @@ export default function CheckInScreen() {
         setShowConflicts(true);
     };
 
+    useEffect(() => {
+        if (!showReport) return;
+        const validation = validateCheckInReportDates(reportStart, reportEnd);
+        if (validation) return;
+        let active = true;
+        getCheckInReportRows({
+            eventId,
+            startDate: reportStart,
+            endDate: reportEnd,
+            meal: reportMeal,
+        })
+            .then((rows) => {
+                if (active && mountedRef.current) setReportRowCount(rows.length);
+            })
+            .catch(() => {
+                if (active && mountedRef.current) setReportRowCount(null);
+            });
+        return () => {
+            active = false;
+        };
+    }, [eventId, reportEnd, reportMeal, reportStart, showReport]);
+
+    const handleExportReport = async () => {
+        if (reportExporting) return;
+        const validation = validateCheckInReportDates(reportStart, reportEnd);
+        if (validation) {
+            setReportNotice({ tone: 'error', message: validation });
+            return;
+        }
+        setReportExporting(true);
+        setReportNotice(null);
+        try {
+            const result = await exportCheckInReportCsv({
+                eventId,
+                eventName: profile?.name ?? `event-${eventId}`,
+                startDate: reportStart,
+                endDate: reportEnd,
+                meal: reportMeal,
+            });
+            if (mountedRef.current) {
+                setReportNotice({
+                    tone: 'success',
+                    message: `${result.rowCount} check-in${result.rowCount === 1 ? '' : 's'} exported as ${result.fileName}.`,
+                });
+            }
+        } catch (error) {
+            if (mountedRef.current) {
+                setReportNotice({
+                    tone: 'error',
+                    message:
+                        error instanceof Error
+                            ? error.message
+                            : 'Could not export the report.',
+                });
+            }
+        } finally {
+            if (mountedRef.current) setReportExporting(false);
+        }
+    };
+
     const canScan = isOnline || cachedGuestCount > 0;
     const progressLabel = rosterProgress
         ? rosterProgress.total
@@ -1202,6 +1280,34 @@ export default function CheckInScreen() {
                             </View>
                         </View>
 
+                        {profile.recipe.meals ? (
+                            <TouchableOpacity
+                                style={styles.reportButton}
+                                onPress={() => {
+                                    setReportNotice(null);
+                                    setReportRowCount(null);
+                                    setShowReport(true);
+                                }}
+                                accessibilityRole="button"
+                                accessibilityLabel="Export check-in CSV report"
+                            >
+                                <Ionicons
+                                    name="document-text-outline"
+                                    size={18}
+                                    color="#111827"
+                                />
+                                <View style={styles.reportButtonTextWrap}>
+                                    <Text style={styles.reportButtonTitle}>
+                                        Export check-in CSV
+                                    </Text>
+                                    <Text style={styles.reportButtonSubtitle}>
+                                        Date range, optional meal · works
+                                        offline
+                                    </Text>
+                                </View>
+                            </TouchableOpacity>
+                        ) : null}
+
                         <Text style={styles.sectionTitle}>
                             {isLifetime ? 'Accredited Guests' : "Today's Check-ins"}
                             {hasActivityFeed && stand ? ` · ${stand}` : ''}
@@ -1248,6 +1354,10 @@ export default function CheckInScreen() {
                                     <Text style={styles.activityMeta}>
                                         {item.location_name
                                             ? `${item.location_name} • `
+                                            : ''}
+                                        {item.meal &&
+                                        item.meal !== 'Unspecified'
+                                            ? `${item.meal} • `
                                             : ''}
                                         {item.time}
                                     </Text>
@@ -1439,6 +1549,185 @@ export default function CheckInScreen() {
                     </View>
                 </View>
             </Modal>
+
+            <Modal
+                visible={showReport}
+                transparent
+                animationType="slide"
+                onRequestClose={() => {
+                    if (!reportExporting) setShowReport(false);
+                }}
+            >
+                <View style={styles.modalOverlay}>
+                    <View style={styles.modalCard}>
+                        <View style={styles.modalHeader}>
+                            <Text style={styles.modalTitle}>Check-in report</Text>
+                            <TouchableOpacity
+                                onPress={() => setShowReport(false)}
+                                disabled={reportExporting}
+                            >
+                                <Text style={styles.modalClose}>Close</Text>
+                            </TouchableOpacity>
+                        </View>
+                        <ScrollView
+                            style={styles.reportScroll}
+                            keyboardShouldPersistTaps="handled"
+                        >
+                            <Text style={styles.reportHelper}>
+                                Check-ins recorded on this device for the
+                                active event ({profile.name}). Queued offline
+                                check-ins are included; conflicts are excluded.
+                            </Text>
+                            <View style={styles.reportRangeRow}>
+                                <View style={styles.reportField}>
+                                    <Text style={styles.reportLabel}>
+                                        Start date
+                                    </Text>
+                                    <TextInput
+                                        style={styles.reportInput}
+                                        value={reportStart}
+                                        onChangeText={(text) => {
+                                            setReportStart(text);
+                                            setReportRowCount(null);
+                                            setReportNotice(null);
+                                        }}
+                                        placeholder="YYYY-MM-DD"
+                                        autoCapitalize="none"
+                                        autoCorrect={false}
+                                    />
+                                </View>
+                                <View style={styles.reportField}>
+                                    <Text style={styles.reportLabel}>
+                                        End date
+                                    </Text>
+                                    <TextInput
+                                        style={styles.reportInput}
+                                        value={reportEnd}
+                                        onChangeText={(text) => {
+                                            setReportEnd(text);
+                                            setReportRowCount(null);
+                                            setReportNotice(null);
+                                        }}
+                                        placeholder="YYYY-MM-DD"
+                                        autoCapitalize="none"
+                                        autoCorrect={false}
+                                    />
+                                </View>
+                            </View>
+                            <TouchableOpacity
+                                style={styles.todayBtn}
+                                onPress={() => {
+                                    const today = getServerDate();
+                                    setReportStart(today);
+                                    setReportEnd(today);
+                                    setReportRowCount(null);
+                                    setReportNotice(null);
+                                }}
+                            >
+                                <Text style={styles.todayBtnText}>Today</Text>
+                            </TouchableOpacity>
+
+                            <Text style={styles.reportLabel}>Meal</Text>
+                            <View style={styles.reportChips}>
+                                {(
+                                    [
+                                        'All',
+                                        ...MEAL_DISPLAY_NAMES,
+                                    ] as CheckInReportMealFilter[]
+                                ).map((meal) => {
+                                    const active = reportMeal === meal;
+                                    return (
+                                        <TouchableOpacity
+                                            key={meal}
+                                            style={[
+                                                styles.reportChip,
+                                                active
+                                                    ? styles.reportChipActive
+                                                    : null,
+                                            ]}
+                                            onPress={() => {
+                                                setReportMeal(meal);
+                                                setReportRowCount(null);
+                                                setReportNotice(null);
+                                            }}
+                                        >
+                                            <Text
+                                                style={[
+                                                    styles.reportChipText,
+                                                    active
+                                                        ? styles.reportChipTextActive
+                                                        : null,
+                                                ]}
+                                            >
+                                                {meal}
+                                            </Text>
+                                        </TouchableOpacity>
+                                    );
+                                })}
+                            </View>
+
+                            <Text style={styles.reportCount}>
+                                {reportRowCount === null
+                                    ? 'Enter a valid date range to preview rows.'
+                                    : `${reportRowCount} check-in${reportRowCount === 1 ? '' : 's'} ready to export.`}
+                            </Text>
+                            {reportNotice ? (
+                                <View
+                                    style={[
+                                        styles.reprintNotice,
+                                        reportNotice.tone === 'success'
+                                            ? styles.reprintNoticeSuccess
+                                            : styles.reprintNoticeError,
+                                    ]}
+                                >
+                                    <Text
+                                        style={[
+                                            styles.reprintNoticeText,
+                                            reportNotice.tone === 'success'
+                                                ? styles.reprintNoticeSuccessText
+                                                : styles.reprintNoticeErrorText,
+                                        ]}
+                                    >
+                                        {reportNotice.message}
+                                    </Text>
+                                </View>
+                            ) : null}
+                        </ScrollView>
+                        <View style={styles.modalActions}>
+                            <TouchableOpacity
+                                style={styles.modalSecondaryBtn}
+                                disabled={reportExporting}
+                                onPress={() => setShowReport(false)}
+                            >
+                                <Text style={styles.modalSecondaryText}>
+                                    Close
+                                </Text>
+                            </TouchableOpacity>
+                            <TouchableOpacity
+                                style={[
+                                    styles.modalPrimaryBtn,
+                                    reportExporting
+                                        ? styles.modalPrimaryBtnDisabled
+                                        : null,
+                                ]}
+                                disabled={reportExporting}
+                                onPress={() => void handleExportReport()}
+                            >
+                                {reportExporting ? (
+                                    <ActivityIndicator
+                                        size="small"
+                                        color="#FFF"
+                                    />
+                                ) : (
+                                    <Text style={styles.modalPrimaryText}>
+                                        Export CSV
+                                    </Text>
+                                )}
+                            </TouchableOpacity>
+                        </View>
+                    </View>
+                </View>
+            </Modal>
         </View>
     );
 }
@@ -1522,6 +1811,10 @@ const styles = StyleSheet.create({
     queueActions: { flexDirection: 'row', gap: 8 },
     queueActionBtn: { paddingVertical: 8, paddingHorizontal: 12, borderRadius: 999, backgroundColor: '#EFF6FF' },
     queueActionText: { color: '#1D4ED8', fontSize: 12, fontWeight: '700' },
+    reportButton: { flexDirection: 'row', alignItems: 'center', gap: 12, backgroundColor: '#FFF', borderWidth: 1, borderColor: '#E5E7EB', borderRadius: 12, padding: 14, marginBottom: 16 },
+    reportButtonTextWrap: { flex: 1 },
+    reportButtonTitle: { fontSize: 15, fontWeight: '700', color: '#111827' },
+    reportButtonSubtitle: { fontSize: 12, color: '#6B7280', marginTop: 2 },
     sectionTitle: { fontSize: 15, fontWeight: '600', color: '#6B7280', marginBottom: 12, textTransform: 'uppercase', letterSpacing: 0.5 },
     activityRow: { paddingHorizontal: 16, width: '100%', maxWidth: 720, alignSelf: 'center' },
     activityItem: { flexDirection: 'row', alignItems: 'center', backgroundColor: '#FFF', padding: 16, borderRadius: 12, borderWidth: 1, borderColor: '#E5E7EB', marginBottom: 8 },
@@ -1545,5 +1838,20 @@ const styles = StyleSheet.create({
     modalSecondaryBtn: { flex: 1, paddingVertical: 13, borderRadius: 12, borderWidth: 1, borderColor: '#D1D5DB', alignItems: 'center' },
     modalSecondaryText: { fontSize: 14, fontWeight: '700', color: '#374151' },
     modalPrimaryBtn: { flex: 1, paddingVertical: 13, borderRadius: 12, backgroundColor: '#111827', alignItems: 'center' },
+    modalPrimaryBtnDisabled: { backgroundColor: '#9CA3AF' },
     modalPrimaryText: { fontSize: 14, fontWeight: '700', color: '#FFF' },
+    reportScroll: { maxHeight: 420 },
+    reportHelper: { fontSize: 13, lineHeight: 19, color: '#6B7280', marginBottom: 14 },
+    reportRangeRow: { flexDirection: 'row', gap: 10 },
+    reportField: { flex: 1 },
+    reportLabel: { fontSize: 12, fontWeight: '700', color: '#374151', marginBottom: 6, textTransform: 'uppercase', letterSpacing: 0.4 },
+    reportInput: { backgroundColor: '#F9FAFB', borderWidth: 1, borderColor: '#D1D5DB', borderRadius: 10, paddingHorizontal: 12, paddingVertical: 10, fontSize: 15, color: '#111827' },
+    todayBtn: { alignSelf: 'flex-start', backgroundColor: '#EFF6FF', borderRadius: 999, paddingVertical: 8, paddingHorizontal: 14, marginTop: 10, marginBottom: 14 },
+    todayBtnText: { color: '#1D4ED8', fontSize: 13, fontWeight: '700' },
+    reportChips: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginBottom: 14 },
+    reportChip: { borderWidth: 1, borderColor: '#D1D5DB', borderRadius: 999, paddingVertical: 8, paddingHorizontal: 12, backgroundColor: '#FFF' },
+    reportChipActive: { backgroundColor: '#111827', borderColor: '#111827' },
+    reportChipText: { fontSize: 13, fontWeight: '600', color: '#374151' },
+    reportChipTextActive: { color: '#FFF' },
+    reportCount: { fontSize: 13, fontWeight: '600', color: '#374151', marginBottom: 12 },
 });

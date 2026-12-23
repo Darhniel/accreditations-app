@@ -12,6 +12,12 @@ export function isServerToday(value: string | null | undefined): boolean {
     return Boolean(value) && value === getServerDate();
 }
 
+/** Minutes elapsed since midnight in the server's Africa/Lagos timezone. */
+export function getServerMinutes(now: number = Date.now()): number {
+    const shifted = new Date(now + SERVER_OFFSET_MS);
+    return shifted.getUTCHours() * 60 + shifted.getUTCMinutes();
+}
+
 /** Matches the API's `hh:mm AM/PM` representation. */
 export function formatServerTime(now: number = Date.now()): string {
     const shifted = new Date(now + SERVER_OFFSET_MS);

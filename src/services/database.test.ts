@@ -258,7 +258,7 @@ describe('database v6 migration', () => {
         const db = rawDb(HAKUNA_DB);
         expect(
             db.prepare('PRAGMA user_version').get()
-        ).toMatchObject({ user_version: 8 });
+        ).toMatchObject({ user_version: 9 });
 
         const guestColumns = (
             db.prepare('PRAGMA table_info(local_guests)').all() as {
@@ -284,13 +284,27 @@ describe('database v6 migration', () => {
             }[]
         ).map((column) => column.name);
         expect(pendingColumns).toEqual(
-            expect.arrayContaining(['lookup_field', 'context_json', 'slip_printed'])
+            expect.arrayContaining([
+                'lookup_field',
+                'context_json',
+                'slip_printed',
+                'meal',
+            ])
+        );
+
+        const checkInColumns = (
+            db.prepare('PRAGMA table_info(local_checkins)').all() as {
+                name: string;
+            }[]
+        ).map((column) => column.name);
+        expect(checkInColumns).toEqual(
+            expect.arrayContaining(['meal', 'event_id'])
         );
 
         expect(
             db.prepare(
                 `SELECT organizer_id, recipe_version, lookup_field, context_json,
-                        slip_printed
+                        slip_printed, meal
                  FROM pending_actions WHERE identifier = 'FF-OLD'`
             ).get()
         ).toEqual({
@@ -299,6 +313,7 @@ describe('database v6 migration', () => {
             lookup_field: null,
             context_json: null,
             slip_printed: 0,
+            meal: null,
         });
 
         expect(
@@ -542,6 +557,255 @@ describe('per-stand check-in history', () => {
             booking_code: 'EKO-MOB001',
             is_accredited: true,
         });
+    });
+});
+
+describe('local meal tracking', () => {
+    it('allows different meals at Lobby but blocks the same meal for the same card', async () => {
+        const { database } = await loadModules();
+        await database.cacheGuestList({ guests: [janeGuest] });
+
+        await database.queueCachedCheckIn('EKO-MOB001', 21, false, {
+            lookupField: 'guest_id',
+            context: { accreditation_point_id: 1 },
+            stand: 'Lobby',
+            meal: 'Breakfast',
+            slipPrinted: true,
+        });
+        await expect(
+            database.queueCachedCheckIn('EKO-MOB001', 21, false, {
+                lookupField: 'guest_id',
+                context: { accreditation_point_id: 1 },
+                stand: 'Lobby',
+                meal: 'Breakfast',
+                slipPrinted: true,
+            })
+        ).rejects.toThrow(/already checked in for Breakfast at Lobby/);
+
+        await database.queueCachedCheckIn('EKO-MOB001', 21, false, {
+            lookupField: 'guest_id',
+            context: { accreditation_point_id: 1 },
+            stand: 'Lobby',
+            meal: 'Lunch',
+            slipPrinted: true,
+        });
+
+        const pending = await database.getPendingActions();
+        expect(pending.map((action) => action.meal)).toEqual([
+            'Breakfast',
+            'Lunch',
+        ]);
+
+        const checkIns = await database.getLocalCheckIns(undefined, 21);
+        expect(checkIns).toHaveLength(2);
+        expect(checkIns).toEqual(
+            expect.arrayContaining([
+                expect.objectContaining({
+                    location_name: 'Lobby',
+                    meal: 'Breakfast',
+                }),
+                expect.objectContaining({
+                    location_name: 'Lobby',
+                    meal: 'Lunch',
+                }),
+            ])
+        );
+
+        const queuedLog = await database.getLocalQueuedCheckInLog(
+            'Lobby',
+            21
+        );
+        expect(queuedLog.map((row) => row.meal)).toEqual(
+            expect.arrayContaining(['Breakfast', 'Lunch'])
+        );
+    });
+
+    it('detects an existing local meal check-in for online duplicate blocking', async () => {
+        const { database } = await loadModules();
+        await database.recordLocalCheckIn({
+            cardUsed: 'EKO-MOB001',
+            bookingCode: 'EKO-MOB001',
+            locationName: 'Lobby',
+            eventId: 21,
+            meal: 'Lunch',
+        });
+
+        await expect(
+            database.hasLocalMealCheckIn({
+                eventId: 21,
+                stand: 'Lobby',
+                meal: 'Lunch',
+                cardUsed: 'eko-mob001',
+            })
+        ).resolves.toBe(true);
+        await expect(
+            database.hasLocalMealCheckIn({
+                eventId: 21,
+                stand: 'Lobby',
+                meal: 'Dinner',
+                cardUsed: 'EKO-MOB001',
+            })
+        ).resolves.toBe(false);
+        await expect(
+            database.hasLocalMealCheckIn({
+                eventId: 22,
+                stand: 'Lobby',
+                meal: 'Lunch',
+                cardUsed: 'EKO-MOB001',
+            })
+        ).resolves.toBe(false);
+
+        // A family member card's shared booking code must not block the main
+        // card's own meal check-in.
+        await database.recordLocalCheckIn({
+            cardUsed: 'EKO-MOB001-C2',
+            bookingCode: 'EKO-MOB001',
+            locationName: 'Lobby',
+            eventId: 21,
+            meal: 'Dinner',
+        });
+        await expect(
+            database.hasLocalMealCheckIn({
+                eventId: 21,
+                stand: 'Lobby',
+                meal: 'Dinner',
+                cardUsed: 'EKO-MOB001',
+            })
+        ).resolves.toBe(false);
+        await expect(
+            database.hasLocalMealCheckIn({
+                eventId: 21,
+                stand: 'Lobby',
+                meal: 'Dinner',
+                cardUsed: 'EKO-MOB001-C2',
+            })
+        ).resolves.toBe(true);
+    });
+
+    it('builds report rows with legacy Unspecified meals and queued records', async () => {
+        const { database } = await loadModules();
+        await database.cacheGuestList({ guests: [janeGuest, otherGuest] });
+        await database.recordLocalCheckIn({
+            cardUsed: 'EKO-MOB001',
+            bookingCode: 'EKO-MOB001',
+            locationName: 'Lobby',
+            date: '2026-12-15',
+            time: '09:00',
+            eventId: 21,
+            meal: 'Breakfast',
+        });
+        await database.recordLocalCheckIn({
+            cardUsed: 'EKO-MOB001-C2',
+            bookingCode: 'EKO-MOB001',
+            locationName: 'Lobby',
+            date: '2026-12-15',
+            time: '12:30',
+            eventId: 21,
+            meal: 'Lunch',
+        });
+        // Pre-v9 legacy row: no meal, no event binding.
+        rawDb(HAKUNA_DB)
+            .prepare(
+                `INSERT INTO local_checkins
+                 (pending_action_id, stand_key, stand_label, card_used,
+                  booking_code, date, time, meal, event_id, created_at)
+                 VALUES (NULL, 'lobby', 'Lobby', 'EKO-MOB002', 'EKO-MOB002',
+                         '2026-12-14', '08:15', NULL, NULL, 1)`
+            )
+            .run();
+
+        await database.queueCachedCheckIn('EKO-MOB001', 21, false, {
+            lookupField: 'guest_id',
+            context: { accreditation_point_id: 1 },
+            stand: 'Lobby',
+            meal: 'Dinner',
+            slipPrinted: true,
+        });
+
+        const rows = await database.getLocalReportCheckIns({
+            eventId: 21,
+            startDate: '2026-12-14',
+            endDate: '2999-12-31',
+        });
+        expect(rows).toEqual(
+            expect.arrayContaining([
+                {
+                    date: '2026-12-14',
+                    meal: 'Unspecified',
+                    guest_name: 'Bola Other',
+                    booking_code: 'EKO-MOB002',
+                    stand_label: 'Lobby',
+                    time: '08:15',
+                },
+                {
+                    date: '2026-12-15',
+                    meal: 'Breakfast',
+                    guest_name: 'Jane Buyer',
+                    booking_code: 'EKO-MOB001',
+                    stand_label: 'Lobby',
+                    time: '09:00',
+                },
+                {
+                    date: '2026-12-15',
+                    meal: 'Lunch',
+                    guest_name: 'John Member',
+                    booking_code: 'EKO-MOB001',
+                    stand_label: 'Lobby',
+                    time: '12:30',
+                },
+            ])
+        );
+        expect(rows.some((row) => row.meal === 'Dinner')).toBe(true);
+
+        // Legacy NULL event rows stay visible, while rows bound to another
+        // event are excluded.
+        await database.recordLocalCheckIn({
+            cardUsed: 'EKO-MOB002',
+            bookingCode: 'EKO-MOB002',
+            locationName: 'Lobby',
+            date: '2026-12-15',
+            time: '18:30',
+            eventId: 22,
+            meal: 'Dinner',
+        });
+        const event22Rows = await database.getLocalReportCheckIns({
+            eventId: 22,
+            startDate: '2026-12-14',
+            endDate: '2999-12-31',
+        });
+        expect(event22Rows).toHaveLength(2);
+        expect(event22Rows[0]).toMatchObject({
+            date: '2026-12-14',
+            meal: 'Unspecified',
+            booking_code: 'EKO-MOB002',
+        });
+        expect(event22Rows[1]).toMatchObject({
+            date: '2026-12-15',
+            meal: 'Dinner',
+            booking_code: 'EKO-MOB002',
+        });
+    });
+
+    it('excludes conflicted queued check-ins from reports', async () => {
+        const { database } = await loadModules();
+        await database.cacheGuestList({ guests: [janeGuest] });
+        await database.queueCachedCheckIn('EKO-MOB001', 21, false, {
+            lookupField: 'guest_id',
+            context: { accreditation_point_id: 1 },
+            stand: 'Lobby',
+            meal: 'Lunch',
+            slipPrinted: true,
+        });
+        const pending = await database.getPendingActions();
+        await database.markActionConflict(pending[0].id, 'No days left');
+
+        await expect(
+            database.getLocalReportCheckIns({
+                eventId: 21,
+                startDate: '2000-01-01',
+                endDate: '2999-12-31',
+            })
+        ).resolves.toEqual([]);
     });
 });
 

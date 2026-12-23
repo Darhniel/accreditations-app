@@ -35,6 +35,13 @@ const SCOPE_VALUES: AccreditationScope[] = ['daily', 'lifetime'];
 const DATE_FORMAT_VALUES: RecipeDateFormat[] = ['iso', 'dd/mm/yyyy'];
 const SEARCH_MODE_VALUES: RecipeSearchMode[] = ['server', 'roster', 'none'];
 const AUTH_TYPES = ['none', 'bearer', 'api_key', 'basic'] as const;
+const MEAL_NAME_VALUES = ['Breakfast', 'Lunch', 'Dinner'] as const;
+const TIME_OF_DAY_PATTERN = /^([01]\d|2[0-3]):[0-5]\d$/;
+
+const timeOfDayMinutes = (value: string): number => {
+    const [hours, minutes] = value.split(':').map(Number);
+    return hours * 60 + minutes;
+};
 
 const ENDPOINT_KEYS = [
     'scan',
@@ -524,6 +531,60 @@ export function validateOrganizerRecipe(value: unknown): RecipeValidationResult 
                 ) {
                     add(`activity.${key}`, 'expected a string');
                 }
+            }
+        }
+    }
+
+    if (value.meals !== undefined && value.meals !== null) {
+        if (!isRecord(value.meals)) {
+            add('meals', 'expected an object or null');
+        } else {
+            if (!isNonEmptyString(value.meals.stand)) {
+                add('meals.stand', 'expected a non-empty string');
+            }
+            if (!Array.isArray(value.meals.periods) || value.meals.periods.length === 0) {
+                add('meals.periods', 'expected a non-empty array');
+            } else {
+                value.meals.periods.forEach((period, index) => {
+                    const path = `meals.periods.${index}`;
+                    if (!isRecord(period)) {
+                        add(path, 'expected an object');
+                        return;
+                    }
+                    if (
+                        !MEAL_NAME_VALUES.includes(
+                            period.meal as (typeof MEAL_NAME_VALUES)[number]
+                        )
+                    ) {
+                        add(
+                            `${path}.meal`,
+                            `expected one of ${MEAL_NAME_VALUES.join(', ')}`
+                        );
+                    }
+                    const startValid =
+                        typeof period.start === 'string' &&
+                        TIME_OF_DAY_PATTERN.test(period.start);
+                    const endValid =
+                        typeof period.end === 'string' &&
+                        TIME_OF_DAY_PATTERN.test(period.end);
+                    if (!startValid) {
+                        add(`${path}.start`, 'expected HH:MM');
+                    }
+                    if (!endValid) {
+                        add(`${path}.end`, 'expected HH:MM');
+                    }
+                    if (
+                        startValid &&
+                        endValid &&
+                        timeOfDayMinutes(period.end as string) <=
+                            timeOfDayMinutes(period.start as string)
+                    ) {
+                        add(
+                            `${path}.end`,
+                            'expected a later time than start (windows cannot cross midnight)'
+                        );
+                    }
+                });
             }
         }
     }

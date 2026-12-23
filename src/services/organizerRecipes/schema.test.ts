@@ -4,6 +4,7 @@ import {
     FLYINGFISH_RECIPE,
     HAKUNA_RECIPE,
     MOCK_RECIPE,
+    withBundledRecipeDefaults,
 } from './bundled';
 import { parseOrganizerRecipe, validateOrganizerRecipe } from './schema';
 
@@ -155,5 +156,78 @@ describe('schema v2', () => {
         expect(errors).toContain('activity.path');
         expect(errors).toContain('activity.items_path');
         expect(errors).toContain('activity.time_path');
+    });
+
+    it('accepts an optional meals configuration and rejects invalid windows', () => {
+        expect(
+            validateOrganizerRecipe({
+                ...HAKUNA_RECIPE,
+                meals: {
+                    stand: 'Dining Hall',
+                    periods: [
+                        { meal: 'Brunch', start: '11:00', end: '12:00' },
+                    ],
+                },
+            }).errors.join('\n')
+        ).toContain('meals.periods.0.meal');
+
+        expect(
+            validateOrganizerRecipe({
+                ...HAKUNA_RECIPE,
+                meals: {
+                    stand: 'Dining Hall',
+                    periods: [
+                        { meal: 'Dinner', start: '22:00', end: '24:00' },
+                    ],
+                },
+            }).valid
+        ).toBe(false);
+
+        expect(
+            validateOrganizerRecipe({
+                ...HAKUNA_RECIPE,
+                meals: {
+                    stand: 'Dining Hall',
+                    periods: [
+                        { meal: 'Dinner', start: '20:00', end: '18:00' },
+                    ],
+                },
+            }).errors.join('\n')
+        ).toContain('meals.periods.0.end');
+
+        expect(
+            validateOrganizerRecipe({
+                ...HAKUNA_RECIPE,
+                meals: {
+                    stand: 'Dining Hall',
+                    periods: [
+                        { meal: 'Dinner', start: '18:00', end: '22:00' },
+                    ],
+                },
+            })
+        ).toEqual({ valid: true, errors: [] });
+    });
+
+    it('backfills bundled meal settings without overwriting recipe values', () => {
+        const remote = {
+            ...HAKUNA_RECIPE,
+            schema_version: 2 as const,
+            meals: null,
+        };
+        expect(withBundledRecipeDefaults(remote).meals).toEqual(
+            HAKUNA_RECIPE.meals
+        );
+
+        const custom = {
+            ...HAKUNA_RECIPE,
+            meals: {
+                stand: 'Dining Hall',
+                periods: [
+                    { meal: 'Lunch' as const, start: '12:00', end: '14:00' },
+                ],
+            },
+        };
+        expect(withBundledRecipeDefaults(custom).meals).toEqual(custom.meals);
+        expect(withBundledRecipeDefaults(FLYINGFISH_RECIPE).meals).toBeUndefined();
     });
 });

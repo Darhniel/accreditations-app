@@ -1,4 +1,9 @@
-import type { GuestSummary, OrganizerPassCard, StaffSummary } from '@/types';
+import type {
+    GuestSummary,
+    MealName,
+    OrganizerPassCard,
+    StaffSummary,
+} from '@/types';
 import {
     accreditOrganizerGuest,
     accreditOrganizerStaff,
@@ -11,6 +16,7 @@ import {
     cacheGuest,
     cacheStaff,
     getCachedContextOptions,
+    hasLocalMealCheckIn,
     queueCachedCheckIn,
     queueCachedGiftCollection,
     queueCachedStaffCheckIn,
@@ -19,6 +25,7 @@ import {
 import { getActiveOrganizerRecipe } from './organizerProfiles';
 import { missingRequiredContext } from './organizerRecipes';
 import { recipeScopesCheckInsByStand } from './guestMembers';
+import { isMealName, isMealTrackingStand } from './meals';
 import { buildLocalSlipPayload } from './slipPayload';
 
 export type ActionOutcomeStatus = 'success' | 'already' | 'queued';
@@ -43,6 +50,8 @@ interface GuestActionInput {
     card?: OrganizerPassCard | null;
     /** Terminal stand (accreditation point label) issuing this check-in. */
     stand?: string | null;
+    /** Meal selected at a configured meal-service stand. */
+    meal?: MealName | null;
 }
 
 const assertRequiredContext = (context: Record<string, unknown>): void => {
@@ -103,12 +112,20 @@ export async function performGuestCheckIn(
     const standLabel = input.stand?.trim() || null;
     const standScoped =
         Boolean(standLabel) && recipeScopesCheckInsByStand();
+    const meal =
+        input.meal &&
+        isMealName(input.meal) &&
+        standLabel &&
+        isMealTrackingStand(standLabel)
+            ? input.meal
+            : null;
     const queueOptions = {
         lookupField,
         context,
         slipPrinted,
         ...(cardToken ? { cardToken } : {}),
         ...(standLabel ? { stand: standLabel } : {}),
+        ...(meal ? { meal } : {}),
     };
 
     const queueCheckIn = async (message: string): Promise<ActionResult> => {
@@ -138,6 +155,21 @@ export async function performGuestCheckIn(
     }
 
     try {
+        if (meal && standLabel) {
+            const duplicate = await hasLocalMealCheckIn({
+                eventId: input.eventId,
+                stand: standLabel,
+                meal,
+                cardUsed: identifier,
+            });
+            if (duplicate) {
+                throw new OrganizerApiError(
+                    `This guest is already checked in for ${meal} at ${standLabel}.`,
+                    409,
+                    null
+                );
+            }
+        }
         const data = await accreditOrganizerGuest(
             lookupField === 'guest_id'
                 ? (input.guestId ?? identifier)
@@ -154,6 +186,8 @@ export async function performGuestCheckIn(
                 cardUsed: cardToken ?? bookingCode,
                 bookingCode,
                 locationName: standLabel,
+                eventId: input.eventId,
+                ...(meal ? { meal } : {}),
             });
         }
         return {

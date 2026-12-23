@@ -7,6 +7,7 @@ const dbMocks = vi.hoisted(() => ({
     cacheGuest: vi.fn(async () => undefined),
     cacheStaff: vi.fn(async () => undefined),
     getCachedContextOptions: vi.fn(async () => [] as { value: unknown; label: string }[]),
+    hasLocalMealCheckIn: vi.fn(async () => false),
     queueCachedCheckIn: vi.fn(),
     queueCachedGiftCollection: vi.fn(),
     queueCachedStaffCheckIn: vi.fn(),
@@ -17,6 +18,7 @@ vi.mock('./database', () => ({
     cacheGuest: dbMocks.cacheGuest,
     cacheStaff: dbMocks.cacheStaff,
     getCachedContextOptions: dbMocks.getCachedContextOptions,
+    hasLocalMealCheckIn: dbMocks.hasLocalMealCheckIn,
     queueCachedCheckIn: dbMocks.queueCachedCheckIn,
     queueCachedGiftCollection: dbMocks.queueCachedGiftCollection,
     queueCachedStaffCheckIn: dbMocks.queueCachedStaffCheckIn,
@@ -68,6 +70,8 @@ beforeEach(() => {
     dbMocks.getCachedContextOptions.mockResolvedValue([
         { value: 4, label: 'Gate A' },
     ]);
+    dbMocks.hasLocalMealCheckIn.mockReset();
+    dbMocks.hasLocalMealCheckIn.mockResolvedValue(false);
     dbMocks.queueCachedCheckIn.mockReset();
     dbMocks.queueCachedCheckIn.mockResolvedValue(queuedGuest);
     dbMocks.queueCachedGiftCollection.mockReset();
@@ -175,7 +179,126 @@ describe('Hakuna Matata guest check-in actions', () => {
             cardUsed: 'EKO-MOB001',
             bookingCode: 'EKO-MOB001',
             locationName: 'Lobby',
+            eventId: 21,
         });
+    });
+
+    it('records the selected meal at Lobby without sending it to the API', async () => {
+        fetchMock.mockResolvedValueOnce(
+            jsonResponse({
+                status: 200,
+                message: 'Guest accredited successfully.',
+                guest: hakunaGuest,
+                accreditation: {
+                    id: 101,
+                    accreditation_point: 'Lobby',
+                    accredited_at: '2026-12-15 12:30:10',
+                },
+            })
+        );
+
+        const result = await performGuestCheckIn({
+            guestId: 1,
+            uniqueCode: 'EKO-MOB001',
+            eventId: 21,
+            online: true,
+            context: { accreditation_point_id: 4 },
+            stand: 'Lobby',
+            meal: 'Lunch',
+        });
+
+        expect(result.status).toBe('success');
+        const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+        expect(JSON.parse(String(init.body))).toEqual({
+            guest_id: 1,
+            accreditation_point_id: 4,
+        });
+        expect(dbMocks.hasLocalMealCheckIn).toHaveBeenCalledWith({
+            eventId: 21,
+            stand: 'Lobby',
+            meal: 'Lunch',
+            cardUsed: 'EKO-MOB001',
+        });
+        expect(dbMocks.recordLocalCheckIn).toHaveBeenCalledWith({
+            cardUsed: 'EKO-MOB001',
+            bookingCode: 'EKO-MOB001',
+            locationName: 'Lobby',
+            eventId: 21,
+            meal: 'Lunch',
+        });
+    });
+
+    it('blocks a same-card duplicate check-in for the same meal online', async () => {
+        dbMocks.hasLocalMealCheckIn.mockResolvedValueOnce(true);
+
+        await expect(
+            performGuestCheckIn({
+                guestId: 1,
+                uniqueCode: 'EKO-MOB001',
+                eventId: 21,
+                online: true,
+                context: { accreditation_point_id: 4 },
+                stand: 'Lobby',
+                meal: 'Lunch',
+            })
+        ).rejects.toMatchObject({
+            status: 409,
+            message: 'This guest is already checked in for Lunch at Lobby.',
+        });
+        expect(fetchMock).not.toHaveBeenCalled();
+        expect(dbMocks.queueCachedCheckIn).not.toHaveBeenCalled();
+    });
+
+    it('ignores a meal outside the configured meal stand', async () => {
+        fetchMock.mockResolvedValueOnce(
+            jsonResponse({
+                status: 200,
+                message: 'Guest accredited successfully.',
+                guest: hakunaGuest,
+                accreditation: {
+                    id: 101,
+                    accreditation_point: 'Gate A',
+                    accredited_at: '2026-12-15 12:30:10',
+                },
+            })
+        );
+
+        await performGuestCheckIn({
+            guestId: 1,
+            uniqueCode: 'EKO-MOB001',
+            eventId: 21,
+            online: true,
+            context: { accreditation_point_id: 4 },
+            stand: 'Gate A',
+            meal: 'Lunch',
+        });
+
+        expect(dbMocks.hasLocalMealCheckIn).not.toHaveBeenCalled();
+        expect(dbMocks.recordLocalCheckIn).toHaveBeenCalledWith({
+            cardUsed: 'EKO-MOB001',
+            bookingCode: 'EKO-MOB001',
+            locationName: 'Gate A',
+            eventId: 21,
+        });
+    });
+
+    it('queues the selected meal at Lobby when offline', async () => {
+        await performGuestCheckIn({
+            guestId: 1,
+            uniqueCode: 'EKO-MOB001',
+            eventId: 21,
+            online: false,
+            context: { accreditation_point_id: 4 },
+            stand: 'Lobby',
+            meal: 'Dinner',
+        });
+
+        expect(dbMocks.queueCachedCheckIn).toHaveBeenCalledWith(
+            'EKO-MOB001',
+            21,
+            false,
+            expect.objectContaining({ stand: 'Lobby', meal: 'Dinner' })
+        );
     });
 
     it('treats a 400 is_already_accredited (no days left) as an already result', async () => {

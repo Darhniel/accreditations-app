@@ -10,6 +10,7 @@
 import {
     ACTIVE_BUNDLED_RECIPES,
     profileFromRecipe,
+    withBundledRecipeDefaults,
     type OrganizerProfileView,
     type OrganizerRecipe,
 } from './organizerRecipes';
@@ -49,9 +50,10 @@ export const registerOrganizerRecipe = (
     recipe: OrganizerRecipe,
     eventId?: number
 ): OrganizerProfile => {
-    const profile = profileFromRecipe(recipe);
+    const mergedRecipe = withBundledRecipeDefaults(recipe);
+    const profile = profileFromRecipe(mergedRecipe);
     ORGANIZER_PROFILES[profile.key] = profile;
-    const scopedEventId = eventId ?? recipe.event_id;
+    const scopedEventId = eventId ?? mergedRecipe.event_id;
     if (typeof scopedEventId === 'number') {
         eventProfiles.set(scopedEventId, profile);
     }

@@ -264,6 +264,14 @@ export const HAKUNA_RECIPE: OrganizerRecipe = {
         accredited_at_path: 'accredited_at',
         ok_path: 'ok',
     },
+    meals: {
+        stand: 'Lobby',
+        periods: [
+            { meal: 'Breakfast', start: '06:00', end: '10:30' },
+            { meal: 'Lunch', start: '12:00', end: '15:00' },
+            { meal: 'Dinner', start: '18:00', end: '22:00' },
+        ],
+    },
     code: { field: 'unique_code', aliases: ['booking_id', 'qr_token'] },
     endpoints: {
         scan: {
@@ -419,6 +427,21 @@ export const BUNDLED_RECIPES_BY_SLUG: Record<string, OrganizerRecipe> =
 export const bundledRecipeForSlug = (
     slug: string
 ): OrganizerRecipe | null => BUNDLED_RECIPES_BY_SLUG[slug] ?? null;
+
+/**
+ * Remote and cached recipes carry API details, while bundled recipes may also
+ * carry local-only capabilities (for example meal tracking) that the backend
+ * does not know about yet. Backfill missing local blocks without replacing any
+ * value the supplied recipe already defines.
+ */
+export const withBundledRecipeDefaults = (
+    recipe: OrganizerRecipe
+): OrganizerRecipe => {
+    if (recipe.meals) return recipe;
+    const bundled = bundledRecipeForSlug(recipe.organizer.slug);
+    if (!bundled?.meals) return recipe;
+    return { ...recipe, meals: bundled.meals };
+};
 
 export const profileFromRecipe = (
     recipe: OrganizerRecipe

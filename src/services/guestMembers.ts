@@ -1,4 +1,9 @@
-import type { ActivityLog, GuestSummary, OrganizerPassCard } from '@/types';
+import type {
+    ActivityLog,
+    GuestSummary,
+    MealDisplayName,
+    OrganizerPassCard,
+} from '@/types';
 import { getActiveOrganizerRecipe } from './organizerProfiles';
 import type { OrganizerRecipe } from './organizerRecipes';
 import { getServerDate, isServerToday } from './serverTime';
@@ -234,6 +239,22 @@ export function findTodayAccreditationEvents(
     });
 }
 
+/** Today's accreditation events for this guest/card at one stand. */
+export function findTodayAccreditationEventsAtStand(
+    activity: ActivityLog[],
+    guest: GuestSummary,
+    cardToken: string | null | undefined,
+    stand: string | null | undefined
+): ActivityLog[] {
+    const needle = normalizeStand(stand);
+    if (!needle) return [];
+    return findTodayAccreditationEvents(activity, guest, cardToken).filter(
+        (event) =>
+            Boolean(event.location_name) &&
+            normalizeStand(event.location_name) === needle
+    );
+}
+
 /** Today's accreditation event for this guest/card at one stand, if any. */
 export function findTodayAccreditationEventAtStand(
     activity: ActivityLog[],
@@ -241,14 +262,31 @@ export function findTodayAccreditationEventAtStand(
     cardToken: string | null | undefined,
     stand: string | null | undefined
 ): ActivityLog | null {
-    const needle = normalizeStand(stand);
-    if (!needle) return null;
     return (
-        findTodayAccreditationEvents(activity, guest, cardToken).find(
-            (event) =>
-                Boolean(event.location_name) &&
-                normalizeStand(event.location_name) === needle
-        ) ?? null
+        findTodayAccreditationEventsAtStand(
+            activity,
+            guest,
+            cardToken,
+            stand
+        )[0] ?? null
+    );
+}
+
+/** Today's event for a specific meal at one stand (same-card duplicate guard). */
+export function findTodayAccreditationEventForMeal(
+    activity: ActivityLog[],
+    guest: GuestSummary,
+    cardToken: string | null | undefined,
+    stand: string | null | undefined,
+    meal: MealDisplayName
+): ActivityLog | null {
+    return (
+        findTodayAccreditationEventsAtStand(
+            activity,
+            guest,
+            cardToken,
+            stand
+        ).find((event) => (event.meal ?? 'Unspecified') === meal) ?? null
     );
 }
 

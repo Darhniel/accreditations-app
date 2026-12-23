@@ -95,6 +95,12 @@ export interface StaffSummary {
 export type PendingActionType = 'guest_checkin' | 'guest_gift' | 'staff_checkin';
 export type PendingActionStatus = 'pending' | 'synced' | 'conflict';
 
+/** Meal services tracked at a configured meal stand (Africa/Lagos windows). */
+export type MealName = 'Breakfast' | 'Lunch' | 'Dinner';
+/** Legacy check-ins that predate meal tracking are reported as Unspecified. */
+export type UnspecifiedMeal = 'Unspecified';
+export type MealDisplayName = MealName | UnspecifiedMeal;
+
 export interface PendingAction {
   id: number;
   action_type: PendingActionType;
@@ -121,6 +127,8 @@ export interface PendingAction {
   context_json?: string | null;
   /** 1 when the slip printed at queue time, so replay must not print it (v7). */
   slip_printed?: number | null;
+  /** Meal selected for a local meal-stand check-in (v9). */
+  meal?: MealName | null;
 }
 
 export interface ActivityLog {
@@ -136,4 +144,16 @@ export interface ActivityLog {
   booking_code?: string;
   /** Card QR token used by an organizer activity event, when present. */
   card_used?: string;
+  /** Locally recorded meal; legacy rows without meal data are Unspecified. */
+  meal?: MealDisplayName | null;
+}
+
+/** Detailed row exported in the local CSV check-in report. */
+export interface CheckInReportRow {
+  date: string;
+  meal: MealDisplayName;
+  guest_name: string;
+  booking_code: string;
+  stand_label: string;
+  time: string;
 }
