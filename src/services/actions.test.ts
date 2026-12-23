@@ -10,6 +10,7 @@ const dbMocks = vi.hoisted(() => ({
     queueCachedCheckIn: vi.fn(),
     queueCachedGiftCollection: vi.fn(),
     queueCachedStaffCheckIn: vi.fn(),
+    recordLocalCheckIn: vi.fn(async () => undefined),
 }));
 
 vi.mock('./database', () => ({
@@ -19,6 +20,7 @@ vi.mock('./database', () => ({
     queueCachedCheckIn: dbMocks.queueCachedCheckIn,
     queueCachedGiftCollection: dbMocks.queueCachedGiftCollection,
     queueCachedStaffCheckIn: dbMocks.queueCachedStaffCheckIn,
+    recordLocalCheckIn: dbMocks.recordLocalCheckIn,
 }));
 
 vi.mock('./organizerReporting', () => ({
@@ -70,6 +72,7 @@ beforeEach(() => {
     dbMocks.queueCachedCheckIn.mockResolvedValue(queuedGuest);
     dbMocks.queueCachedGiftCollection.mockReset();
     dbMocks.queueCachedStaffCheckIn.mockReset();
+    dbMocks.recordLocalCheckIn.mockClear();
     fetchMock.mockReset();
     vi.stubGlobal('fetch', fetchMock);
     setActiveOrganizerProfileKey('flyingfish');
@@ -142,6 +145,37 @@ describe('Hakuna Matata guest check-in actions', () => {
         );
         expect(dbMocks.cacheGuest).toHaveBeenCalledTimes(1);
         expect(dbMocks.queueCachedCheckIn).not.toHaveBeenCalled();
+        expect(dbMocks.recordLocalCheckIn).not.toHaveBeenCalled();
+    });
+
+    it('records the terminal stand after an online check-in', async () => {
+        fetchMock.mockResolvedValueOnce(
+            jsonResponse({
+                status: 200,
+                message: 'Guest accredited successfully.',
+                guest: hakunaGuest,
+                accreditation: {
+                    id: 101,
+                    accreditation_point: 'Lobby',
+                    accredited_at: '2026-12-15 09:30:10',
+                },
+            })
+        );
+
+        await performGuestCheckIn({
+            guestId: 1,
+            uniqueCode: 'EKO-MOB001',
+            eventId: 21,
+            online: true,
+            context: { accreditation_point_id: 4 },
+            stand: 'Lobby',
+        });
+
+        expect(dbMocks.recordLocalCheckIn).toHaveBeenCalledWith({
+            cardUsed: 'EKO-MOB001',
+            bookingCode: 'EKO-MOB001',
+            locationName: 'Lobby',
+        });
     });
 
     it('treats a 400 is_already_accredited (no days left) as an already result', async () => {
@@ -258,6 +292,25 @@ describe('Hakuna Matata guest check-in actions', () => {
             }
         );
         expect(dbMocks.cacheGuest).not.toHaveBeenCalled();
+    });
+
+    it('queues the selected stand when offline', async () => {
+        await performGuestCheckIn({
+            guestId: 1,
+            uniqueCode: 'EKO-MOB001',
+            eventId: 21,
+            online: false,
+            context: { accreditation_point_id: 4 },
+            stand: 'Lobby',
+        });
+
+        expect(dbMocks.queueCachedCheckIn).toHaveBeenCalledWith(
+            'EKO-MOB001',
+            21,
+            false,
+            expect.objectContaining({ stand: 'Lobby' })
+        );
+        expect(dbMocks.recordLocalCheckIn).not.toHaveBeenCalled();
     });
 
     it('queues with the context when the organizer service is unreachable', async () => {

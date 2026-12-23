@@ -1,5 +1,6 @@
 import type { ActivityLog, GuestSummary, OrganizerPassCard } from '@/types';
 import { getActiveOrganizerRecipe } from './organizerProfiles';
+import type { OrganizerRecipe } from './organizerRecipes';
 import { getServerDate, isServerToday } from './serverTime';
 
 export interface GuestMemberRow {
@@ -13,7 +14,51 @@ export interface GuestMemberRow {
     checkedIn: boolean;
 }
 
+export interface GuestMemberRowOptions {
+    /** True when the recipe tracks check-ins per accreditation point. */
+    standScoped?: boolean;
+    stand?: string | null;
+    activity?: ActivityLog[];
+}
+
 const cardKey = (card: OrganizerPassCard) => card.token.trim().toLowerCase();
+
+const normalizeStand = (value: string | null | undefined): string =>
+    (value ?? '').trim().toLowerCase().replace(/\s+/g, ' ');
+
+/** True when the recipe exposes an accreditation point/location selector. */
+export function recipeHasAccreditationPointContext(
+    recipe: OrganizerRecipe
+): boolean {
+    return Object.entries(recipe.context_options ?? {}).some(
+        ([key, option]) =>
+            key === 'accreditation_point_id' ||
+            (option?.label ?? '').toLowerCase().includes('point')
+    );
+}
+
+/**
+ * A recipe is location-scoped when it selects an accreditation point. Recipes
+ * cached from an older backend may predate the `repeat_same_day` flag, so the
+ * presence of the point selector is the durable signal. Other organizers have
+ * no point selector and keep their single roster-wide check-in state.
+ */
+export function recipeScopesCheckInsByStand(
+    recipe: OrganizerRecipe = getActiveOrganizerRecipe()
+): boolean {
+    return (
+        recipeHasAccreditationPointContext(recipe) ||
+        recipe.accreditation.repeat_same_day === true
+    );
+}
+
+/** Organizers with points/repeat support accept repeat scans on the same day. */
+export function recipeAllowsSameDayRepeats(recipe: OrganizerRecipe): boolean {
+    return (
+        recipe.accreditation.repeat_same_day === true ||
+        recipeHasAccreditationPointContext(recipe)
+    );
+}
 
 /** True when the card's record says it was already used today. */
 export function isCardAccreditedToday(card: OrganizerPassCard): boolean {
@@ -24,11 +69,9 @@ export function isCardAccreditedToday(card: OrganizerPassCard): boolean {
     );
 }
 
-function recipeAllowsRepeatSameDay(): boolean {
+function activeRecipeAllowsRepeatSameDay(): boolean {
     try {
-        return (
-            getActiveOrganizerRecipe().accreditation.repeat_same_day === true
-        );
+        return recipeAllowsSameDayRepeats(getActiveOrganizerRecipe());
     } catch {
         return false;
     }
@@ -39,10 +82,7 @@ export function isCardUnavailable(card: OrganizerPassCard): boolean {
     // Some organizers (for example Hakuna Matata) allow repeated scans on the
     // same Africa/Lagos date even after the day's allowance is used up. Only
     // the server can tell whether a repeat is valid, so do not block locally.
-    if (
-        recipeAllowsRepeatSameDay() &&
-        accreditedToday
-    ) {
+    if (activeRecipeAllowsRepeatSameDay() && accreditedToday) {
         return false;
     }
     return (
@@ -149,6 +189,17 @@ export function findTodayAccreditationEvent(
     guest: GuestSummary,
     cardToken: string | null | undefined
 ): ActivityLog | null {
+    return (
+        findTodayAccreditationEvents(activity, guest, cardToken)[0] ?? null
+    );
+}
+
+/** Every matching accreditation event for this guest/card on today's date. */
+export function findTodayAccreditationEvents(
+    activity: ActivityLog[],
+    guest: GuestSummary,
+    cardToken: string | null | undefined
+): ActivityLog[] {
     const today = getServerDate();
     const bookingCode = (
         guest.unique_code ||
@@ -169,19 +220,52 @@ export function findTodayAccreditationEvent(
     const events = activity.filter(
         (event) => event.is_accredited && event.date === today
     );
+    return events.filter((event) => {
+        const cardUsed = (event.card_used ?? '').trim().toLowerCase();
+        const eventBooking = (event.booking_code ?? '')
+            .trim()
+            .toLowerCase();
+        if (token && cardUsed === token) return true;
+        if (!isPrimary) return false;
+        if (!cardUsed && eventBooking && eventBooking === bookingCode) {
+            return true;
+        }
+        return cardUsed === bookingCode;
+    });
+}
+
+/** Today's accreditation event for this guest/card at one stand, if any. */
+export function findTodayAccreditationEventAtStand(
+    activity: ActivityLog[],
+    guest: GuestSummary,
+    cardToken: string | null | undefined,
+    stand: string | null | undefined
+): ActivityLog | null {
+    const needle = normalizeStand(stand);
+    if (!needle) return null;
     return (
-        events.find((event) => {
-            const cardUsed = (event.card_used ?? '').trim().toLowerCase();
-            const eventBooking = (event.booking_code ?? '')
-                .trim()
-                .toLowerCase();
-            if (token && cardUsed === token) return true;
-            if (!isPrimary) return false;
-            if (!cardUsed && eventBooking && eventBooking === bookingCode) {
-                return true;
-            }
-            return cardUsed === bookingCode;
-        }) ?? null
+        findTodayAccreditationEvents(activity, guest, cardToken).find(
+            (event) =>
+                Boolean(event.location_name) &&
+                normalizeStand(event.location_name) === needle
+        ) ?? null
+    );
+}
+
+/** Today's accreditation events for this guest/card at other stands. */
+export function findTodayAccreditationEventsElsewhere(
+    activity: ActivityLog[],
+    guest: GuestSummary,
+    cardToken: string | null | undefined,
+    stand: string | null | undefined
+): ActivityLog[] {
+    const needle = normalizeStand(stand);
+    if (!needle) return [];
+    return findTodayAccreditationEvents(activity, guest, cardToken).filter(
+        (event) => {
+            const location = normalizeStand(event.location_name);
+            return Boolean(location) && location !== needle;
+        }
     );
 }
 
@@ -281,11 +365,27 @@ export function markGuestCardAccredited(
  */
 export function guestMemberRows(
     guests: GuestSummary[],
-    query: string
+    query: string,
+    options: GuestMemberRowOptions = {}
 ): GuestMemberRow[] {
     const needle = query.trim().toLowerCase();
     const rows: GuestMemberRow[] = [];
     const seenCards = new Set<string>();
+    const standScoped = Boolean(options.standScoped && options.stand);
+    const checkedInAtCurrentStand = (
+        guest: GuestSummary,
+        token: string | null | undefined
+    ): boolean =>
+        standScoped
+            ? Boolean(
+                  findTodayAccreditationEventAtStand(
+                      options.activity ?? [],
+                      guest,
+                      token,
+                      options.stand
+                  )
+              )
+            : false;
 
     for (const guest of guests) {
         const primaryCode = guest.unique_code || guest.ticket_number;
@@ -316,7 +416,9 @@ export function guestMemberRows(
                 ]
                     .filter(Boolean)
                     .join(' · '),
-                checkedIn: isCardUnavailable(card),
+                checkedIn: standScoped
+                    ? checkedInAtCurrentStand(guest, card.token)
+                    : isCardUnavailable(card),
             });
         }
 
@@ -343,9 +445,14 @@ export function guestMemberRows(
                 [guest.package_type, guest.email, guest.phone]
                     .filter(Boolean)
                     .join(' · ') || guest.ticket_number,
-            checkedIn: primaryCard
-                ? isCardUnavailable(primaryCard)
-                : guest.is_checked_in_today,
+            checkedIn: standScoped
+                ? checkedInAtCurrentStand(
+                      guest,
+                      primaryCard?.token ?? primaryCode
+                  )
+                : primaryCard
+                  ? isCardUnavailable(primaryCard)
+                  : guest.is_checked_in_today,
         });
     }
 

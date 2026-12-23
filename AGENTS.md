@@ -8,6 +8,7 @@ Expo ships breaking changes every SDK release. APIs you remember are likely rena
 2. Fetch the matching versioned docs: `https://docs.expo.dev/versions/v<major>.0.0/`
 3. For anything else, fetch https://docs.expo.dev/llms.txt — an index of all Expo docs with corrections to common LLM misconceptions. Follow its links to the specific page you need; never answer from memory.
 
+<!-- // "projectId": "fdc73fe4-6cb5-4c96-9123-9c4f0682c95a" -->
 ## Commands
 
 Use `bunx` instead of `npx` if the project uses bun (`bun.lock` present).

@@ -14,9 +14,11 @@ import {
     queueCachedCheckIn,
     queueCachedGiftCollection,
     queueCachedStaffCheckIn,
+    recordLocalCheckIn,
 } from './database';
 import { getActiveOrganizerRecipe } from './organizerProfiles';
 import { missingRequiredContext } from './organizerRecipes';
+import { recipeScopesCheckInsByStand } from './guestMembers';
 import { buildLocalSlipPayload } from './slipPayload';
 
 export type ActionOutcomeStatus = 'success' | 'already' | 'queued';
@@ -39,6 +41,8 @@ interface GuestActionInput {
     context?: Record<string, unknown>;
     /** Family member / pass card selected for this accreditation. */
     card?: OrganizerPassCard | null;
+    /** Terminal stand (accreditation point label) issuing this check-in. */
+    stand?: string | null;
 }
 
 const assertRequiredContext = (context: Record<string, unknown>): void => {
@@ -96,11 +100,15 @@ export async function performGuestCheckIn(
         cardToken || !input.guestId ? 'unique_code' : 'guest_id';
     const identifier = cardToken ?? input.uniqueCode;
     const slipPrinted = Boolean(getActiveOrganizerRecipe().responses.print_path);
+    const standLabel = input.stand?.trim() || null;
+    const standScoped =
+        Boolean(standLabel) && recipeScopesCheckInsByStand();
     const queueOptions = {
         lookupField,
         context,
         slipPrinted,
         ...(cardToken ? { cardToken } : {}),
+        ...(standLabel ? { stand: standLabel } : {}),
     };
 
     const queueCheckIn = async (message: string): Promise<ActionResult> => {
@@ -139,6 +147,15 @@ export async function performGuestCheckIn(
             input.card ?? null
         );
         await cacheGuest(data.rawGuest);
+        if (standScoped && standLabel && !data.already_accredited) {
+            const bookingCode =
+                data.rawGuest.unique_code ?? data.guest?.unique_code ?? input.uniqueCode;
+            await recordLocalCheckIn({
+                cardUsed: cardToken ?? bookingCode,
+                bookingCode,
+                locationName: standLabel,
+            });
+        }
         return {
             status: data.already_accredited ? 'already' : 'success',
             message: data.message,

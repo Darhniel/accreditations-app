@@ -41,6 +41,7 @@ import {
     getCachedStaffCount,
     getConflictCount,
     getLocalActivityLog,
+    getLocalCheckIns,
     getLocalQueuedCheckInLog,
     getPendingCount,
     getRecentConflicts,
@@ -61,7 +62,10 @@ import {
     isTerminalHardwareAvailable,
     printOrganizerSlip,
 } from '@/services/terminalHardware';
-import { guestMemberRows } from '@/services/guestMembers';
+import {
+    guestMemberRows,
+    recipeScopesCheckInsByStand,
+} from '@/services/guestMembers';
 import { useTerminalLocation } from '@/hooks/useTerminalLocation';
 import { buildReprintSlipPayload } from '@/services/reprintPayload';
 import { normalizeStandLabel } from '@/services/terminalStand';
@@ -129,6 +133,9 @@ export default function CheckInScreen() {
     const minimumSearchLength = profile?.minimumSearchLength ?? 3;
     const searchMode = profile?.searchMode ?? 'server';
     const hasActivityFeed = Boolean(profile?.recipe.activity);
+    const standScopedByRecipe = Boolean(
+        profile && recipeScopesCheckInsByStand(profile.recipe)
+    );
 
     const [isOnline, setIsOnline] = useState(true);
     const [searchQuery, setSearchQuery] = useState('');
@@ -136,6 +143,7 @@ export default function CheckInScreen() {
     const [isSearching, setIsSearching] = useState(false);
 
     const [activityLog, setActivityLog] = useState<ActivityLog[]>([]);
+    const [localCheckIns, setLocalCheckIns] = useState<ActivityLog[]>([]);
     const [pendingCount, setPendingCount] = useState(0);
     const [conflictCount, setConflictCount] = useState(0);
     const [conflicts, setConflicts] = useState<PendingAction[]>([]);
@@ -326,14 +334,17 @@ export default function CheckInScreen() {
     }, [eventId]);
 
     const hydrateFromCache = useCallback(async () => {
-        const [guestCount, staffCount, log] = await Promise.all([
-            getCachedGuestCount(),
-            getCachedStaffCount(),
-            getLocalActivityLog(),
-        ]);
+        const [guestCount, staffCount, log, standCheckIns] =
+            await Promise.all([
+                getCachedGuestCount(),
+                getCachedStaffCount(),
+                getLocalActivityLog(),
+                getLocalCheckIns(),
+            ]);
         if (mountedRef.current) {
             setCachedGuestCount(guestCount);
             setCachedStaffCount(staffCount);
+            setLocalCheckIns(standCheckIns);
             if (log.length > 0) setActivityLog(log);
         }
         return { guestCount, staffCount };
@@ -1303,7 +1314,11 @@ export default function CheckInScreen() {
                     keyboardDismissMode="on-drag"
                     showsVerticalScrollIndicator
                 >
-                    {guestMemberRows(searchResults, searchQuery).map((row) => (
+                    {guestMemberRows(searchResults, searchQuery, {
+                        standScoped: standScopedByRecipe && Boolean(stand),
+                        stand,
+                        activity: [...activityLog, ...localCheckIns],
+                    }).map((row) => (
                         <TouchableOpacity
                             key={row.key}
                             style={styles.dropdownItem}

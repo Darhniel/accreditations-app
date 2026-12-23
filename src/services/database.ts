@@ -22,6 +22,10 @@ import {
     type RecipeContextValue,
 } from './organizerRecipes';
 import type { GuestLookupField } from './organizerCommon';
+import {
+    findTodayAccreditationEventAtStand,
+    recipeScopesCheckInsByStand,
+} from './guestMembers';
 
 const dbInstances = new Map<OrganizerProfileKey, SQLite.SQLiteDatabase>();
 const initPromises = new Map<
@@ -269,6 +273,34 @@ const migratePendingActionsToV7 = async (
     }
 };
 
+/**
+ * v8: per-stand check-in history. Organizers that allow repeat scans at a
+ * selected accreditation point record each stand check-in here so a guest can
+ * check in at Lobby and then Car Park, while a return to Lobby still shows
+ * that they were already checked in there.
+ */
+const migrateCheckInsToV8 = async (
+    db: SQLite.SQLiteDatabase
+): Promise<void> => {
+    await db.execAsync(`
+        CREATE TABLE IF NOT EXISTS local_checkins (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          pending_action_id INTEGER,
+          stand_key TEXT NOT NULL,
+          stand_label TEXT NOT NULL,
+          card_used TEXT,
+          booking_code TEXT,
+          date TEXT NOT NULL,
+          time TEXT,
+          created_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_local_checkins_date
+          ON local_checkins(date);
+        CREATE INDEX IF NOT EXISTS idx_local_checkins_pending
+          ON local_checkins(pending_action_id);
+    `);
+};
+
 const openAndMigrate = async (
     profile: OrganizerProfile
 ): Promise<SQLite.SQLiteDatabase> => {
@@ -362,7 +394,8 @@ const openAndMigrate = async (
     await migratePendingActionsToV5(db, profile);
     await migratePendingActionsToV6(db);
     await migratePendingActionsToV7(db);
-    await db.execAsync('PRAGMA user_version = 7;');
+    await migrateCheckInsToV8(db);
+    await db.execAsync('PRAGMA user_version = 8;');
 
     return db;
 };
@@ -1327,7 +1360,7 @@ const insertPendingAction = async (
         context?: Record<string, unknown> | null;
         slipPrinted?: boolean;
     }
-): Promise<void> => {
+): Promise<number> => {
     const userId = await getCurrentUserId();
     const profile = getActiveOrganizerProfile();
     const hasContext =
@@ -1355,6 +1388,10 @@ const insertPendingAction = async (
         hasContext ? JSON.stringify(action.context) : null,
         action.slipPrinted ? 1 : 0
     );
+    const inserted = await transaction.getFirstAsync<{ id: number }>(
+        'SELECT last_insert_rowid() AS id'
+    );
+    return inserted?.id ?? 0;
 };
 
 export interface QueueCheckInOptions {
@@ -1364,7 +1401,81 @@ export interface QueueCheckInOptions {
     cardToken?: string;
     /** True when the app prints the slip now, so replay must not print it. */
     slipPrinted?: boolean;
+    /** Terminal stand selected for this check-in (accreditation point label). */
+    stand?: string | null;
 }
+
+interface LocalCheckInRow {
+    id: number;
+    pending_action_id: number | null;
+    stand_key: string;
+    stand_label: string;
+    card_used: string | null;
+    booking_code: string | null;
+    date: string;
+    time: string | null;
+    created_at: number;
+}
+
+const normalizeStandKey = (value: string): string =>
+    value.trim().toLowerCase().replace(/\s+/g, ' ');
+
+const localCheckInRowToActivity = (row: LocalCheckInRow): ActivityLog => ({
+    id: -Math.abs(row.id),
+    guest_name: '',
+    category_name: '',
+    verified_by_name: null,
+    location_name: row.stand_label,
+    date: row.date,
+    time: row.time ?? '',
+    is_accredited: true,
+    ...(row.booking_code ? { booking_code: row.booking_code } : {}),
+    ...(row.card_used ? { card_used: row.card_used } : {}),
+});
+
+/** Records an online check-in at a stand for per-location status display. */
+export const recordLocalCheckIn = async (input: {
+    cardUsed?: string | null;
+    bookingCode?: string | null;
+    locationName: string;
+    date?: string;
+    time?: string;
+}): Promise<void> => {
+    if (!recipeScopesCheckInsByStand()) return;
+    const locationName = input.locationName.trim();
+    if (!locationName) return;
+    const now = Date.now();
+    await withDatabaseTransaction(async (transaction) => {
+        await transaction.runAsync(
+            `INSERT INTO local_checkins
+             (pending_action_id, stand_key, stand_label, card_used,
+              booking_code, date, time, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+            null,
+            normalizeStandKey(locationName),
+            locationName,
+            input.cardUsed?.trim() || null,
+            input.bookingCode?.trim() || null,
+            input.date ?? getServerDate(now),
+            input.time ?? formatServerTime(now),
+            now
+        );
+    });
+};
+
+/** Today's locally recorded stand check-ins for the active organizer. */
+export const getLocalCheckIns = async (
+    date: string = getServerDate()
+): Promise<ActivityLog[]> => {
+    const db = await getDb();
+    const rows = await db.getAllAsync<LocalCheckInRow>(
+        `SELECT * FROM local_checkins
+         WHERE date = ?
+         ORDER BY created_at DESC, id DESC`,
+        date
+    );
+    return rows.map(localCheckInRowToActivity);
+};
 
 export const queueCachedCheckIn = async (
     identifier: string,
@@ -1384,10 +1495,33 @@ export const queueCachedCheckIn = async (
         const card = cardToken
             ? findCardByToken(cardsForRow(guest), cardToken)
             : null;
+        const standLabel = options.stand?.trim() || null;
+        const standScoped = Boolean(standLabel) && recipeScopesCheckInsByStand();
+        const standKey = standLabel ? normalizeStandKey(standLabel) : null;
+        const storedIdentifier =
+            cardToken ??
+            (options.lookupField === 'guest_id'
+                ? guest.unique_code
+                : identifier.trim());
         const alreadyMessage =
-            'This guest is already checked in or has a pending offline check-in.';
+            standScoped && standLabel
+                ? `This guest is already checked in at ${standLabel} or has a pending offline check-in there.`
+                : 'This guest is already checked in or has a pending offline check-in.';
 
-        if (cardToken) {
+        if (standScoped && standLabel && standKey) {
+            const todayRows = await transaction.getAllAsync<LocalCheckInRow>(
+                'SELECT * FROM local_checkins WHERE date = ?',
+                getServerDate(now)
+            );
+            const activity = todayRows.map(localCheckInRowToActivity);
+            const atStand = findTodayAccreditationEventAtStand(
+                activity,
+                guestSummary,
+                cardToken ?? storedIdentifier,
+                standLabel
+            );
+            if (atStand) throw new Error(alreadyMessage);
+        } else if (cardToken) {
             if (card?.is_accredited) throw new Error(alreadyMessage);
             const pending = await transaction.getFirstAsync<{ id: number }>(
                 `SELECT id FROM pending_actions
@@ -1400,12 +1534,7 @@ export const queueCachedCheckIn = async (
             throw new Error(alreadyMessage);
         }
 
-        const storedIdentifier =
-            cardToken ??
-            (options.lookupField === 'guest_id'
-                ? guest.unique_code
-                : identifier.trim());
-        await insertPendingAction(transaction, {
+        const pendingId = await insertPendingAction(transaction, {
             actionType: 'guest_checkin',
             identifier: storedIdentifier,
             guestId: guest.id,
@@ -1414,6 +1543,22 @@ export const queueCachedCheckIn = async (
             context: options.context ?? null,
             slipPrinted: options.slipPrinted,
         });
+        if (standScoped && standLabel && standKey) {
+            await transaction.runAsync(
+                `INSERT INTO local_checkins
+                 (pending_action_id, stand_key, stand_label, card_used,
+                  booking_code, date, time, created_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+                pendingId,
+                standKey,
+                standLabel,
+                cardToken ?? storedIdentifier,
+                guest.unique_code || guest.ticket_number || storedIdentifier,
+                getServerDate(now),
+                formatServerTime(now),
+                now
+            );
+        }
 
         const cards = guestSummary.cards ?? [];
         const nextCards = card
@@ -1706,6 +1851,11 @@ export const markActionConflict = async (
             Date.now(),
             id
         );
+        // A rejected queued check-in did not happen at its stand.
+        await transaction.runAsync(
+            'DELETE FROM local_checkins WHERE pending_action_id = ?',
+            id
+        );
     });
 };
 
@@ -1753,6 +1903,18 @@ export const clearConflicts = async (eventId?: number): Promise<void> => {
 
     await withDatabaseTransaction(async (transaction) => {
         if (eventId) {
+            const conflicts = await transaction.getAllAsync<{ id: number }>(
+                `SELECT id FROM pending_actions
+                 WHERE sync_status = 'conflict' AND user_id = ? AND event_id = ?`,
+                userId,
+                eventId
+            );
+            for (const conflict of conflicts) {
+                await transaction.runAsync(
+                    'DELETE FROM local_checkins WHERE pending_action_id = ?',
+                    conflict.id
+                );
+            }
             await transaction.runAsync(
                 `DELETE FROM pending_actions
                  WHERE sync_status = 'conflict' AND user_id = ? AND event_id = ?`,
@@ -1760,6 +1922,17 @@ export const clearConflicts = async (eventId?: number): Promise<void> => {
                 eventId
             );
         } else {
+            const conflicts = await transaction.getAllAsync<{ id: number }>(
+                `SELECT id FROM pending_actions
+                 WHERE sync_status = 'conflict' AND user_id = ?`,
+                userId
+            );
+            for (const conflict of conflicts) {
+                await transaction.runAsync(
+                    'DELETE FROM local_checkins WHERE pending_action_id = ?',
+                    conflict.id
+                );
+            }
             await transaction.runAsync(
                 `DELETE FROM pending_actions
                  WHERE sync_status = 'conflict' AND user_id = ?`,
@@ -1808,6 +1981,8 @@ export const clearLocalData = async (): Promise<void> => {
                 DELETE FROM local_staff;
                 DELETE FROM context_options;
                 DELETE FROM context_selection;
+                DELETE FROM local_checkins;
+                DELETE FROM local_guest_photos;
             `);
         }
     });

@@ -258,7 +258,7 @@ describe('database v6 migration', () => {
         const db = rawDb(HAKUNA_DB);
         expect(
             db.prepare('PRAGMA user_version').get()
-        ).toMatchObject({ user_version: 7 });
+        ).toMatchObject({ user_version: 8 });
 
         const guestColumns = (
             db.prepare('PRAGMA table_info(local_guests)').all() as {
@@ -304,12 +304,14 @@ describe('database v6 migration', () => {
         expect(
             db.prepare(
                 `SELECT name FROM sqlite_master
-                 WHERE type = 'table' AND name IN ('context_options', 'context_selection')
+                 WHERE type = 'table' AND name IN
+                   ('context_options', 'context_selection', 'local_checkins')
                  ORDER BY name`
             ).all()
         ).toEqual([
             { name: 'context_options' },
             { name: 'context_selection' },
+            { name: 'local_checkins' },
         ]);
 
         // The migrated schema supports the new cache operations immediately.
@@ -459,6 +461,86 @@ describe('queued check-in context', () => {
             lookup_field: 'unique_code',
             context_json: null,
             slip_printed: 0,
+        });
+    });
+});
+
+describe('per-stand check-in history', () => {
+    it('allows offline check-ins at different stands but blocks a repeat at the same stand', async () => {
+        const { database } = await loadModules();
+        await database.cacheGuestList({ guests: [janeGuest] });
+
+        await database.queueCachedCheckIn('EKO-MOB001', 21, false, {
+            lookupField: 'guest_id',
+            context: { accreditation_point_id: 1 },
+            stand: 'Lobby',
+            slipPrinted: true,
+        });
+        await expect(
+            database.queueCachedCheckIn('EKO-MOB001', 21, false, {
+                lookupField: 'guest_id',
+                context: { accreditation_point_id: 1 },
+                stand: 'Lobby',
+                slipPrinted: true,
+            })
+        ).rejects.toThrow(/already checked in at Lobby/);
+
+        await database.queueCachedCheckIn('EKO-MOB001', 21, false, {
+            lookupField: 'guest_id',
+            context: { accreditation_point_id: 2 },
+            stand: 'Car Park',
+            slipPrinted: true,
+        });
+
+        const checkIns = await database.getLocalCheckIns();
+        expect(checkIns).toHaveLength(2);
+        expect(checkIns).toEqual(
+            expect.arrayContaining([
+                expect.objectContaining({
+                    location_name: 'Lobby',
+                    card_used: 'EKO-MOB001',
+                    booking_code: 'EKO-MOB001',
+                }),
+                expect.objectContaining({
+                    location_name: 'Car Park',
+                    card_used: 'EKO-MOB001',
+                    booking_code: 'EKO-MOB001',
+                }),
+            ])
+        );
+        expect(await database.getLocalCheckIns('2000-01-01')).toEqual([]);
+    });
+
+    it('removes a queued check-in record when sync reports a conflict', async () => {
+        const { database } = await loadModules();
+        await database.cacheGuestList({ guests: [janeGuest] });
+        await database.queueCachedCheckIn('EKO-MOB001', 21, false, {
+            lookupField: 'guest_id',
+            context: { accreditation_point_id: 1 },
+            stand: 'Lobby',
+            slipPrinted: true,
+        });
+        const pending = await database.getPendingActions();
+        expect(pending).toHaveLength(1);
+        expect(await database.getLocalCheckIns()).toHaveLength(1);
+
+        await database.markActionConflict(pending[0].id, 'No days left');
+        expect(await database.getLocalCheckIns()).toEqual([]);
+    });
+
+    it('records an online stand check-in', async () => {
+        const { database } = await loadModules();
+        await database.recordLocalCheckIn({
+            cardUsed: 'EKO-MOB001-C2',
+            bookingCode: 'EKO-MOB001',
+            locationName: 'Hakuna Matata',
+        });
+        const [record] = await database.getLocalCheckIns();
+        expect(record).toMatchObject({
+            location_name: 'Hakuna Matata',
+            card_used: 'EKO-MOB001-C2',
+            booking_code: 'EKO-MOB001',
+            is_accredited: true,
         });
     });
 });

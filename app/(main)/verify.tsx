@@ -35,6 +35,7 @@ import {
     findLocalGuestByTicket,
     findLocalStaffByCode,
     getCachedContextOptions,
+    getLocalCheckIns,
     getSelectedContext,
     searchLocalGuests,
     setSelectedContext as persistSelectedContext,
@@ -54,10 +55,13 @@ import { printOrganizerSlip } from '@/services/terminalHardware';
 import {
     defaultGuestCardToken,
     findTodayAccreditationEvent,
+    findTodayAccreditationEventAtStand,
+    findTodayAccreditationEventsElsewhere,
     guestCardTokenForQuery,
     isCardAccreditedToday,
     isCardUnavailable,
     markGuestCardAccredited,
+    recipeScopesCheckInsByStand,
     resolveGuestCard,
 } from '@/services/guestMembers';
 import { useTerminalLocation } from '@/hooks/useTerminalLocation';
@@ -99,6 +103,35 @@ function alreadyAtMessage(event: ActivityLog): string {
     if (where) return `✓ Already accredited at ${where}`;
     if (when) return `✓ Already accredited at ${when}`;
     return '✓ Already accredited';
+}
+
+function alreadyAtStandMessage(
+    event: ActivityLog,
+    stand: string | null,
+    lifetime: boolean
+): string {
+    const where = event.location_name?.trim() || stand?.trim() || '';
+    const when = event.time?.trim();
+    const verb = lifetime ? 'accredited' : 'checked in';
+    if (where && when) return `Already ${verb} at ${where} at ${when}`;
+    if (where) return `Already ${verb} at ${where}`;
+    if (when) return `Already ${verb} at ${when}`;
+    return lifetime ? 'Already accredited here' : 'Already checked in here';
+}
+
+function describeEarlierStands(events: ActivityLog[]): string {
+    const seen = new Set<string>();
+    const parts: string[] = [];
+    for (const event of events) {
+        const where = event.location_name?.trim();
+        if (!where) continue;
+        const key = where.toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const when = event.time?.trim();
+        parts.push(when ? `${where} at ${when}` : where);
+    }
+    return parts.join(', ');
 }
 
 export default function VerifyScreen() {
@@ -146,6 +179,9 @@ export default function VerifyScreen() {
     const isLifetime = profile?.accreditationScope === 'lifetime';
     const repeatSameDay =
         profile?.recipe.accreditation.repeat_same_day === true;
+    const standScopedByRecipe = Boolean(
+        profile && recipeScopesCheckInsByStand(profile.recipe)
+    );
     const supportsStaff = profile?.supportsStaff ?? false;
     const supportsGifts = profile?.supportsGifts ?? false;
     const contextEntries = useMemo(
@@ -168,6 +204,7 @@ export default function VerifyScreen() {
 
     const [isOnline, setIsOnline] = useState(true);
     const [todayActivity, setTodayActivity] = useState<ActivityLog[]>([]);
+    const [localCheckIns, setLocalCheckIns] = useState<ActivityLog[]>([]);
     const [resolution, setResolution] = useState<Resolution>({ kind: 'loading' });
     const [selectedGuest, setSelectedGuest] = useState<GuestSummary | null>(null);
     const [selectedCardToken, setSelectedCardToken] = useState<string | null>(null);
@@ -363,6 +400,11 @@ export default function VerifyScreen() {
         return values;
     }, [selectedContext, standPointKey, standPointOption]);
 
+    const combinedActivity = useMemo(
+        () => [...todayActivity, ...localCheckIns],
+        [todayActivity, localCheckIns]
+    );
+
     const refreshTodayActivity = useCallback(async () => {
         if (!isOnline) return;
         try {
@@ -372,6 +414,15 @@ export default function VerifyScreen() {
             console.warn('Could not load today activity:', error);
         }
     }, [isOnline]);
+
+    const refreshLocalCheckIns = useCallback(async () => {
+        try {
+            const rows = await getLocalCheckIns();
+            if (mountedRef.current) setLocalCheckIns(rows);
+        } catch (error) {
+            console.warn('Could not load local stand check-ins:', error);
+        }
+    }, []);
 
     const resolve = useCallback(async () => {
         setResolution({ kind: 'loading' });
@@ -399,9 +450,15 @@ export default function VerifyScreen() {
             supportsStaff &&
             (kind === 'staff' || STAFF_CODE_PATTERN.test(scannedCode));
 
+        // Load local stand check-ins and today's feed before showing the guest
+        // so the same-stand duplicate guard is accurate on the first render.
+        await Promise.all([
+            refreshLocalCheckIns(),
+            isOnline ? refreshTodayActivity() : Promise.resolve(),
+        ]);
+
         try {
             if (isOnline) {
-                void refreshTodayActivity();
                 if (looksLikeStaff) {
                     const staff = await lookupOrganizerStaff(scannedCode);
                     if (staff) {
@@ -571,6 +628,7 @@ export default function VerifyScreen() {
         isOnline,
         isSearchQuery,
         kind,
+        refreshLocalCheckIns,
         refreshTodayActivity,
         scannedCode,
         supportsStaff,
@@ -622,6 +680,10 @@ export default function VerifyScreen() {
                             online: isOnline,
                             context: checkInContext,
                             card: selectedCard,
+                            stand:
+                                standScopedByRecipe && stand
+                                    ? stand
+                                    : undefined,
                         })
                         : await performGiftCollection({
                             guestId: guest.id,
@@ -641,15 +703,31 @@ export default function VerifyScreen() {
                     const targetGuest =
                         result.guest ?? selectedGuest ?? null;
                     if (targetGuest) {
-                        const event = findTodayAccreditationEvent(
-                            feed,
-                            targetGuest,
-                            checkedCardToken ?? selectedCardToken
-                        );
+                        const token = checkedCardToken ?? selectedCardToken;
+                        const standScoped =
+                            standScopedByRecipe && Boolean(stand?.trim());
+                        const event = standScoped
+                            ? findTodayAccreditationEventAtStand(
+                                  feed,
+                                  targetGuest,
+                                  token,
+                                  stand
+                              )
+                            : findTodayAccreditationEvent(
+                                  feed,
+                                  targetGuest,
+                                  token
+                              );
                         if (event) {
                             result = {
                                 ...result,
-                                message: alreadyAtMessage(event),
+                                message: standScoped
+                                    ? alreadyAtStandMessage(
+                                          event,
+                                          stand,
+                                          isLifetime
+                                      )
+                                    : alreadyAtMessage(event),
                             };
                         }
                     }
@@ -698,6 +776,11 @@ export default function VerifyScreen() {
             }
             if (result.staff) {
                 setResolution({ kind: 'staff', staff: result.staff });
+            }
+
+            if (action === 'checkin') {
+                await refreshLocalCheckIns();
+                if (isOnline) await refreshTodayActivity();
             }
 
             void Haptics.notificationAsync(
@@ -1136,17 +1219,51 @@ export default function VerifyScreen() {
         const displayPhoto = isFamilyMember
             ? selectedCard?.photo_url
             : (guest.photo_url ?? selectedCard?.photo_url);
+        const activeStand = stand?.trim() || null;
+        const standScoped = standScopedByRecipe && Boolean(activeStand);
+        const checkInToken = selectedCard?.token ?? selectedCardToken;
         const checkedInToday = selectedCard
             ? isCardAccreditedToday(selectedCard)
             : guest.is_checked_in_today;
-        const checkedIn = selectedCard
+        const cardUnavailable = selectedCard
             ? isCardUnavailable(selectedCard)
             : guest.is_checked_in_today && !repeatSameDay;
-        const alreadyEvent = findTodayAccreditationEvent(
-            todayActivity,
-            guest,
-            selectedCard?.token ?? selectedCardToken
-        );
+        const atStandEvent = standScoped
+            ? findTodayAccreditationEventAtStand(
+                  combinedActivity,
+                  guest,
+                  checkInToken,
+                  activeStand
+              )
+            : null;
+        const elsewhereEvents = standScoped
+            ? findTodayAccreditationEventsElsewhere(
+                  combinedActivity,
+                  guest,
+                  checkInToken,
+                  activeStand
+              )
+            : [];
+        const alreadyEvent = standScoped
+            ? null
+            : findTodayAccreditationEvent(
+                  combinedActivity,
+                  guest,
+                  checkInToken
+              );
+        const checkedInAtStand = Boolean(atStandEvent);
+        const checkedInTodayAnywhere =
+            checkedInToday ||
+            checkedInAtStand ||
+            elsewhereEvents.length > 0;
+        // A card that just used its day at another stand can still be
+        // accredited again at this stand. Only a card that is unavailable for
+        // another reason (for example no days left on a previous date) blocks.
+        const checkedIn = standScoped
+            ? checkedInAtStand ||
+              (cardUnavailable && !checkedInTodayAnywhere)
+            : cardUnavailable;
+        const showCheckedState = checkedInTodayAnywhere;
         const cannotCheckIn = checkedIn || isBusy || needsContext;
 
         return (
@@ -1227,6 +1344,45 @@ export default function VerifyScreen() {
                             const selected =
                                 selectedCard?.token === card.token;
                             const unavailable = isCardUnavailable(card);
+                            const cardAtStandEvent = standScoped
+                                ? findTodayAccreditationEventAtStand(
+                                      combinedActivity,
+                                      guest,
+                                      card.token,
+                                      activeStand
+                                  )
+                                : null;
+                            const cardElsewhereEvents = standScoped
+                                ? findTodayAccreditationEventsElsewhere(
+                                      combinedActivity,
+                                      guest,
+                                      card.token,
+                                      activeStand
+                                  )
+                                : [];
+                            const cardCheckedToday =
+                                isCardAccreditedToday(card) ||
+                                Boolean(cardAtStandEvent) ||
+                                cardElsewhereEvents.length > 0;
+                            const cardBlocked = standScoped
+                                ? Boolean(cardAtStandEvent) ||
+                                  (unavailable && !cardCheckedToday)
+                                : unavailable;
+                            const cardState = standScoped
+                                ? cardAtStandEvent
+                                    ? 'Checked in here'
+                                    : unavailable && !cardCheckedToday
+                                      ? 'Accredited / unavailable'
+                                      : cardElsewhereEvents.length > 0
+                                        ? 'Checked in elsewhere'
+                                        : selected
+                                          ? 'Selected'
+                                          : 'Tap to select'
+                                : unavailable
+                                  ? 'Accredited / unavailable'
+                                  : selected
+                                    ? 'Selected'
+                                    : 'Tap to select';
                             return (
                                 <TouchableOpacity
                                     key={card.token}
@@ -1244,18 +1400,16 @@ export default function VerifyScreen() {
                                     <Text
                                         style={[
                                             styles.cardPassText,
-                                            unavailable
+                                            cardBlocked
                                                 ? styles.cardPassBlocked
-                                                : selected
+                                                : selected ||
+                                                    cardElsewhereEvents.length >
+                                                        0
                                                   ? styles.cardPassOk
                                                   : null,
                                         ]}
                                     >
-                                        {unavailable
-                                            ? 'Accredited / unavailable'
-                                            : selected
-                                              ? 'Selected'
-                                              : 'Tap to select'}
+                                        {cardState}
                                     </Text>
                                 </TouchableOpacity>
                             );
@@ -1274,22 +1428,42 @@ export default function VerifyScreen() {
                     <View
                         style={[
                             styles.statePill,
-                            checkedInToday ? styles.stateOn : styles.stateOff,
+                            showCheckedState ? styles.stateOn : styles.stateOff,
                         ]}
                     >
                         <Text
                             style={[
                                 styles.stateText,
-                                { color: checkedInToday ? '#15803D' : '#6B7280' },
+                                {
+                                    color: showCheckedState
+                                        ? '#15803D'
+                                        : '#6B7280',
+                                },
                             ]}
                         >
-                            {checkedInToday && alreadyEvent
-                                ? alreadyAtMessage(alreadyEvent)
-                                : checkedInToday
-                                  ? `${isLifetime ? 'Accredited' : 'Checked in'} ${describeTime(guest.accredited_today)}`
-                                  : isLifetime
-                                    ? 'Not accredited yet'
-                                    : 'Not checked in today'}
+                            {standScoped
+                                ? checkedInAtStand && atStandEvent
+                                    ? alreadyAtStandMessage(
+                                          atStandEvent,
+                                          activeStand,
+                                          isLifetime
+                                      )
+                                    : elsewhereEvents.length > 0
+                                      ? `Checked in at ${describeEarlierStands(elsewhereEvents)}`
+                                      : checkedInToday
+                                        ? isLifetime
+                                            ? 'Accredited today (stand not recorded)'
+                                            : 'Checked in today (stand not recorded)'
+                                        : isLifetime
+                                          ? `Not accredited at ${activeStand} yet`
+                                          : `Not checked in at ${activeStand} yet`
+                                : checkedInToday && alreadyEvent
+                                  ? alreadyAtMessage(alreadyEvent)
+                                  : checkedInToday
+                                    ? `${isLifetime ? 'Accredited' : 'Checked in'} ${describeTime(guest.accredited_today)}`
+                                    : isLifetime
+                                      ? 'Not accredited yet'
+                                      : 'Not checked in today'}
                         </Text>
                     </View>
                     {supportsGifts && (
@@ -1315,7 +1489,10 @@ export default function VerifyScreen() {
 
                 {renderContextSelector()}
 
-                {checkedInToday && alreadyEvent && !outcome ? (
+                {!outcome &&
+                  !standScoped &&
+                  checkedInToday &&
+                  alreadyEvent ? (
                     <View style={[styles.banner, styles.bannerWarning]}>
                         <Text style={styles.bannerTitle}>Already accredited</Text>
                         <Text style={styles.bannerText}>
@@ -1356,9 +1533,13 @@ export default function VerifyScreen() {
                                         : `Point “${stand}” not found on server`
                                     : `Select ${missingRequiredContext[0].label.toLowerCase()} first`
                                 : checkedIn
-                                  ? isLifetime
-                                      ? 'Already accredited'
-                                      : 'Already checked in'
+                                  ? standScoped && checkedInAtStand
+                                      ? isLifetime
+                                          ? 'Already accredited at this stand'
+                                          : 'Already checked in at this stand'
+                                      : isLifetime
+                                        ? 'Already accredited'
+                                        : 'Already checked in'
                                   : isLifetime
                                     ? 'Accredit Guest'
                                     : 'Check-In'}
