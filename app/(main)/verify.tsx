@@ -8,7 +8,6 @@ import {
     TouchableOpacity,
     View,
 } from 'react-native';
-import { Image as ExpoImage } from 'expo-image';
 import { StatusBar } from 'expo-status-bar';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import * as Haptics from 'expo-haptics';
@@ -66,6 +65,7 @@ import {
     findStandPointKey,
     findStandPointOption,
 } from '@/services/terminalStand';
+import GuestPhoto from '../../components/GuestPhoto';
 
 type Resolution =
     | { kind: 'loading' }
@@ -167,7 +167,6 @@ export default function VerifyScreen() {
     }, []);
 
     const [isOnline, setIsOnline] = useState(true);
-    const onlineRef = useRef(true);
     const [todayActivity, setTodayActivity] = useState<ActivityLog[]>([]);
     const [resolution, setResolution] = useState<Resolution>({ kind: 'loading' });
     const [selectedGuest, setSelectedGuest] = useState<GuestSummary | null>(null);
@@ -175,7 +174,6 @@ export default function VerifyScreen() {
     const [busy, setBusy] = useState<BusyAction>(null);
     const [outcome, setOutcome] = useState<ActionResult | null>(null);
     const [errorMessage, setErrorMessage] = useState<string | null>(null);
-    const [failedPhotoUrl, setFailedPhotoUrl] = useState<string | null>(null);
     const [printNotice, setPrintNotice] = useState<{
         state: 'printing' | 'printed' | 'failed';
         message: string;
@@ -223,10 +221,6 @@ export default function VerifyScreen() {
             const online = Boolean(
                 state.isConnected && state.isInternetReachable !== false
             );
-            if (onlineRef.current !== online) {
-                onlineRef.current = online;
-                setFailedPhotoUrl(null);
-            }
             setIsOnline(online);
         });
         return () => unsubscribe();
@@ -383,7 +377,6 @@ export default function VerifyScreen() {
         setResolution({ kind: 'loading' });
         setOutcome(null);
         setErrorMessage(null);
-        setFailedPhotoUrl(null);
         setPrintNotice(null);
         setSelectedGuest(null);
         setSelectedCardToken(null);
@@ -942,25 +935,15 @@ export default function VerifyScreen() {
         return (
             <View style={styles.cardPassList}>
                 <View style={styles.cardPassHeader}>
-                    {isOnline && card.photo_url ? (
-                        <ExpoImage
-                            source={{ uri: card.photo_url }}
-                            style={styles.memberThumb}
-                            contentFit="cover"
-                            cachePolicy="none"
-                        />
-                    ) : (
-                        <View
-                            style={[
-                                styles.memberThumb,
-                                styles.memberThumbPlaceholder,
-                            ]}
-                        >
-                            <Text style={styles.memberThumbInitial}>
-                                {title.trim().charAt(0).toUpperCase()}
-                            </Text>
-                        </View>
-                    )}
+                    <GuestPhoto
+                        key={`${isOnline ? 'online' : 'offline'}:${card.token}`}
+                        photoUrl={card.photo_url}
+                        online={isOnline}
+                        name={title}
+                        style={styles.memberThumb}
+                        placeholderStyle={styles.memberThumbPlaceholder}
+                        initialStyle={styles.memberThumbInitial}
+                    />
                     <Text style={styles.cardPassTitle}>{title}</Text>
                 </View>
             <View style={styles.cardPassMeta}>
@@ -1177,25 +1160,16 @@ export default function VerifyScreen() {
                     {displayName}
                 </Text>
 
-                {isOnline &&
-                displayPhoto &&
-                failedPhotoUrl !== displayPhoto ? (
-                    <ExpoImage
-                        source={{ uri: displayPhoto }}
+                {isFamilyMember || displayPhoto ? (
+                    <GuestPhoto
+                        key={`${isOnline ? 'online' : 'offline'}:${displayPhoto ?? ''}`}
+                        photoUrl={displayPhoto}
+                        online={isOnline}
+                        name={displayName}
                         style={styles.guestPhoto}
-                        contentFit="cover"
-                        cachePolicy="none"
-                        onError={() => setFailedPhotoUrl(displayPhoto)}
+                        placeholderStyle={styles.guestPhotoPlaceholder}
+                        initialStyle={styles.guestPhotoInitial}
                     />
-                ) : isFamilyMember || displayPhoto ? (
-                    <View
-                        style={[styles.guestPhoto, styles.guestPhotoPlaceholder]}
-                    >
-                        <Text style={styles.guestPhotoInitial}>
-                            {displayName.trim().charAt(0).toUpperCase() ||
-                                '?'}
-                        </Text>
-                    </View>
                 ) : (
                     <View style={styles.detailList}>
                         <DetailRow label="Email" value={guest.email || '—'} />

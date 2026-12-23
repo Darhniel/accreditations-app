@@ -405,6 +405,7 @@ const enrichGuestWithDetails = async (
     const expectedCardCount = dotNumber(detail, 'number_of_cards');
     if (
         expectedCardCount !== undefined &&
+        expectedCardCount > 0 &&
         cardsRaw.length !== expectedCardCount
     ) {
         throw new Error(

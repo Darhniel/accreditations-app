@@ -321,6 +321,25 @@ describe('database v6 migration', () => {
 });
 
 describe('guest card metadata and offline lookup', () => {
+    it('persists local guest photo file mappings', async () => {
+        const { database } = await loadModules();
+        await database.cacheGuestPhotoFiles([
+            {
+                photoUrl: 'https://example.test/jane.jpg',
+                localUri: 'file:///documents/guest-photos/jane.jpg',
+            },
+        ]);
+
+        await expect(
+            database.getCachedGuestPhotoUri(
+                'https://example.test/jane.jpg'
+            )
+        ).resolves.toBe('file:///documents/guest-photos/jane.jpg');
+        await expect(
+            database.getCachedGuestPhotoUri('https://example.test/unknown.jpg')
+        ).resolves.toBeNull();
+    });
+
     it('stores card metadata and resolves a secondary card token offline', async () => {
         const { database } = await loadModules();
 

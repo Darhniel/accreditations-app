@@ -472,6 +472,33 @@ describe('Hakuna Matata recipe v2', () => {
         );
     });
 
+    it('accepts returned cards when the API reports zero cards', async () => {
+        fetchMock
+            .mockResolvedValueOnce(
+                jsonResponse({
+                    status: 200,
+                    count: 1,
+                    limit: 100,
+                    offset: 0,
+                    guests: [{ ...hakunaGuest, number_of_cards: 0 }],
+                })
+            )
+            .mockResolvedValueOnce(
+                jsonResponse({
+                    status: 200,
+                    guest: {
+                        ...hakunaGuest,
+                        number_of_cards: 0,
+                        cards: hakunaCards,
+                    },
+                })
+            );
+
+        const guests = await fetchOrganizerRoster(HAKUNA_RECIPE);
+
+        expect(guests[0].cards).toHaveLength(2);
+    });
+
     it('resolves a card QR token through card lookup with the card highlighted', async () => {
         fetchMock.mockResolvedValueOnce(
             jsonResponse({

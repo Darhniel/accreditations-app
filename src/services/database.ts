@@ -244,6 +244,11 @@ const migratePendingActionsToV6 = async (
           label TEXT,
           updated_at INTEGER NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS local_guest_photos (
+          photo_url TEXT PRIMARY KEY,
+          local_uri TEXT NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
     `);
 };
 
@@ -969,6 +974,42 @@ export const getCachedStaffCount = async (): Promise<number> => {
         'SELECT COUNT(*) AS count FROM local_staff'
     );
     return result?.count ?? 0;
+};
+
+export const cacheGuestPhotoFiles = async (
+    photos: readonly { photoUrl: string; localUri: string }[]
+): Promise<void> => {
+    if (photos.length === 0) return;
+    const updatedAt = Date.now();
+    await withDatabaseTransaction(async (transaction) => {
+        const statement = await transaction.prepareAsync(
+            `INSERT OR REPLACE INTO local_guest_photos
+             (photo_url, local_uri, updated_at)
+             VALUES (?, ?, ?)`
+        );
+        try {
+            for (const photo of photos) {
+                await statement.executeAsync([
+                    photo.photoUrl,
+                    photo.localUri,
+                    updatedAt,
+                ]);
+            }
+        } finally {
+            await statement.finalizeAsync();
+        }
+    });
+};
+
+export const getCachedGuestPhotoUri = async (
+    photoUrl: string
+): Promise<string | null> => {
+    const db = await getDb();
+    const result = await db.getFirstAsync<{ local_uri: string }>(
+        'SELECT local_uri FROM local_guest_photos WHERE photo_url = ? LIMIT 1',
+        photoUrl
+    );
+    return result?.local_uri ?? null;
 };
 
 export const findLocalGuestByTicket = async (

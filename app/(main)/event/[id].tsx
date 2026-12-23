@@ -34,6 +34,7 @@ import {
 import { ActivityLog, GuestSummary, PendingAction } from '@/types';
 import {
     cacheGuestList,
+    cacheGuestPhotoFiles,
     cacheStaffList,
     clearConflicts,
     getCachedGuestCount,
@@ -47,7 +48,11 @@ import {
     searchLocalGuests,
 } from '@/services/database';
 import { subscribeToSync, SyncEvent, triggerSync } from '@/services/sync';
-import { resolveOrganizerProfileForEvent } from '@/services/organizerProfiles';
+import {
+    getActiveOrganizerProfileKey,
+    resolveOrganizerProfileForEvent,
+    withOrganizerProfileLock,
+} from '@/services/organizerProfiles';
 import { ensureOrganizerProfileForEvent } from '@/services/organizerProfileSwitch';
 import { UnsupportedOrganizerError } from '@/services/organizerRecipes';
 import ResultModal from '../../../components/ResultModal';
@@ -61,6 +66,7 @@ import { useTerminalLocation } from '@/hooks/useTerminalLocation';
 import { buildReprintSlipPayload } from '@/services/reprintPayload';
 import { normalizeStandLabel } from '@/services/terminalStand';
 import { isServerToday } from '@/services/serverTime';
+import { downloadGuestPhotos } from '@/services/guestPhotoFiles';
 
 const ROSTER_TTL_MS = 5 * 60 * 1000;
 
@@ -431,6 +437,30 @@ export default function CheckInScreen() {
 
                 setCachedGuestCount(guests.length);
                 setRosterStatus('ready');
+                const profileKey =
+                    profile?.key ?? getActiveOrganizerProfileKey();
+                const profileChanged = () =>
+                    getActiveOrganizerProfileKey() !== profileKey;
+                void downloadGuestPhotos(
+                    guests,
+                    async (photos) => {
+                        await withOrganizerProfileLock(async () => {
+                            if (profileChanged()) return;
+                            await cacheGuestPhotoFiles(photos);
+                        });
+                    },
+                    profileChanged
+                )
+                    .then(({ failed }) => {
+                        if (failed > 0) {
+                            console.warn(
+                                `Could not download ${failed} guest photo${failed === 1 ? '' : 's'}.`
+                            );
+                        }
+                    })
+                    .catch((photoError: unknown) => {
+                        console.warn('Guest photo storage failed:', photoError);
+                    });
                 if (!hasActivityFeed) {
                     setActivityLog(toOrganizerActivityLog(guests, !isLifetime));
                 }
@@ -473,7 +503,7 @@ export default function CheckInScreen() {
                 }
             }
         },
-        [eventId, hasActivityFeed, hydrateFromCache, isLifetime, isOnline, supportsStaff]
+        [eventId, hasActivityFeed, hydrateFromCache, isLifetime, isOnline, profile, supportsStaff]
     );
 
     useEffect(() => {
